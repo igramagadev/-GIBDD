@@ -197,7 +197,7 @@ class Settings:
     obsolete_department_role_ids: list[int] = field(
         default_factory=lambda: _int_list_env(
             "OBSOLETE_DEPARTMENT_ROLE_IDS",
-            [1488901281652281496, 1489011609316753430, 1500573367311401193],
+            [1489011609316753430, 1500573367311401193],
         )
     )
 

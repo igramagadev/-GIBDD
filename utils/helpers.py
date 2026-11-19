@@ -11,6 +11,7 @@ from config.settings import settings, MIN_MANAGE_RANK, SERGEANT_RANK
 logger = logging.getLogger("bot.helpers")
 
 SEPARATE_BATTALION = "1-й Отдельный Батальон"
+SECOND_BATTALION = "2-й Отдельный Батальон"
 
 _ACADEMY_DEPTS = frozenset({"", "нет", "академия гибдд", "академия"})
 # БМТО больше нет
@@ -588,6 +589,7 @@ def shorten_dept(dept: str) -> str:
         return ""
     d = dept.lower()
     if "спец" in d: return "1СБ"
+    if "2" in d and "батальон" in d: return "2 ОБ"
     if "батальон" in d: return "1 ОБ"
     # if "мто" in d: return "БМТО"  # БМТО больше нет
     if "осб" in d: return "ОСБ"
@@ -639,7 +641,7 @@ def get_nickname_and_roles_for_rank(base_name: str, rank: str, current_dept: str
         else:
             nick = f"Инспектор 1СБ | {base_name}"
             pos_role = "Инспектор 1СБ"
-    elif current_dept == SEPARATE_BATTALION:
+    elif current_dept in (SEPARATE_BATTALION, SECOND_BATTALION):
         if rank_lower in ("сержант", "старший сержант", "ст.сержант", "ст. сержант"):
             nick = f"Стажёр {dept_short} | {base_name}"
             pos_role = "Стажёр БП"
@@ -669,6 +671,8 @@ def fit_nickname(prefix: str, base_name: str, max_len: int = 32) -> str:
         "Стажёр 1СБ": "Стаж.1СБ",
         "Инспектор 1 ОБ": "Инсп.1ОБ",
         "Стажёр 1 ОБ": "Стаж.1ОБ",
+        "Инспектор 2 ОБ": "Инсп.2ОБ",
+        "Стажёр 2 ОБ": "Стаж.2ОБ",
         "Инспектор 1БП": "Инсп.1БП",
         "Инспектор 2БП": "Инсп.2БП",
         "Инспектор 3БП": "Инсп.3БП",
@@ -698,6 +702,8 @@ STANDARD_PREFIXES = {
     "Стажёр 1СБ", "Стаж.1СБ",
     "Инспектор 1 ОБ", "Инсп.1ОБ",
     "Стажёр 1 ОБ", "Стаж.1ОБ",
+    "Инспектор 2 ОБ", "Инсп.2ОБ",
+    "Стажёр 2 ОБ", "Стаж.2ОБ",
     "Инспектор 1БП", "Инсп.1БП",
     "Инспектор 2БП", "Инсп.2БП",
     "Инспектор 3БП", "Инсп.3БП",
