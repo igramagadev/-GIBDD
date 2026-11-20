@@ -1,8 +1,9 @@
 import logging
+import os
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
-LOG_DIR = Path("logs")
+LOG_DIR = Path(os.getenv("LOG_DIR", "data/logs"))
 LOG_FILE = LOG_DIR / "bot.log"
 
 LOG_MAX_BYTES = 5_000_000
@@ -34,4 +35,14 @@ def setup_logging(level: int = logging.INFO) -> None:
         console = logging.StreamHandler()
         console.setFormatter(formatter)
         root.addHandler(console)
+
+def log_access(action: str, *, actor_id: int, allowed: bool, target_id: int = 0, detail: str = "") -> None:
+    logging.getLogger("bot.access").info(
+        "action=%s allowed=%s actor=%s target=%s detail=%s",
+        action,
+        int(bool(allowed)),
+        actor_id,
+        target_id,
+        detail,
+    )
 

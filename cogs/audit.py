@@ -9,13 +9,17 @@ from database import (
     get_user,
     add_or_update_user,
     set_user_status,
-    is_blacklisted,
+    command_refusal,
+    link_user_parent,
+    release_user,
 )
 from utils.helpers import (
     clean_role_name,
     can_manage_role,
     can_manage_audit,
-    find_rank_role,
+    canonical_rank,
+    member_rank_name,
+    rank_grant_refusal,
     send_dm,
     v2_msg,
     get_staff_title,
@@ -23,10 +27,22 @@ from utils.helpers import (
     is_rank_sergeant_or_above,
     list_departments,
     member_department,
+    sanitize_user_text,
     separate_battalion_pings,
+    strip_service_roles,
     employee_refusal,
     promotion_cooldown_notice,
+    channel_matches,
+    discord_reason,
+    punitive_refusal,
+    blacklist_block_message,
 )
+
+
+def _audit_channel_error(interaction) -> str | None:
+    if not channel_matches(interaction, settings.audit_panel_channel_id):
+        return "Кадровый аудит доступен только в канале панели."
+    return None
 from utils.panel_init import send_v2_panel
 logger = logging.getLogger("bot.audit")
 AUDIT_SESSIONS: dict[tuple[int, int], dict] = {}
@@ -63,7 +79,10 @@ async def post_audit_container(guild, container):
         logger.warning("Канал аудита %s не найден", settings.audit_log_channel_id)
         return False
     try:
-        await channel.send(components=[container])
+        await channel.send(
+            components=[container],
+            allowed_mentions=disnake.AllowedMentions(everyone=False, users=True, roles=False),
+        )
         return True
     except disnake.HTTPException as exc:
         logger.error("Ошибка отправки контейнера аудита: %s", exc)
@@ -89,6 +108,14 @@ def build_audit_container(action_verb, performer, target, static_id,
     if submitted_by:
         lines.append(f"**Подал рапорт**: {submitted_by}")
     target_val = f"{target.mention} ({target.id})"
+    static_id = sanitize_user_text(static_id or "")
+    old_rank = sanitize_user_text(old_rank or "") or None
+    new_rank = sanitize_user_text(new_rank or "") or None
+    reason = sanitize_user_text(reason or "") or None
+    old_department = sanitize_user_text(old_department or "") or None
+    new_department = sanitize_user_text(new_department or "") or None
+    issued_roles = sanitize_user_text(issued_roles or "") or None
+    removed_roles = sanitize_user_text(removed_roles or "") or None
     if static_id:
         target_val += f" | Static ID: `{static_id}`"
     lines.append(f"**Сотрудник**: {target_val}")
@@ -175,16 +202,33 @@ class AuditAcceptModal(disnake.ui.Modal):
         if not session:
             await interaction.followup.send(components=[v2_msg("Сессия истекла.")], ephemeral=True)
             return
+        if not can_manage_audit(performer):
+            await interaction.followup.send(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+            return
+        channel_error = _audit_channel_error(interaction)
+        if channel_error:
+            await interaction.followup.send(components=[v2_msg(channel_error)], ephemeral=True)
+            return
         target_id = session["target_id"]
+        if performer.id == target_id:
+            await interaction.followup.send(components=[v2_msg("Нельзя принимать самого себя.")], ephemeral=True)
+            return
+        refusal = rank_grant_refusal(performer, rank_val, guild)
+        if refusal:
+            await interaction.followup.send(components=[v2_msg(refusal)], ephemeral=True)
+            return
+        rank_val = canonical_rank(rank_val)
         target = guild.get_member(target_id)
         if not target:
             await interaction.followup.send(components=[v2_msg("Сотрудник не найден.")], ephemeral=True)
             return
-        if is_blacklisted(target_id):
-            await interaction.followup.send(
-                components=[v2_msg("Пользователь в Чёрном Списке (ЧС)! Принятие заблокировано.")],
-                ephemeral=True
-            )
+        tree_block = command_refusal(performer.id, target.id, actor_is_ss=can_manage_audit(performer))
+        if tree_block:
+            await interaction.followup.send(components=[v2_msg(tree_block)], ephemeral=True)
+            return
+        blocked = blacklist_block_message(target_id)
+        if blocked:
+            await interaction.followup.send(components=[v2_msg(blocked)], ephemeral=True)
             return
         user_db = get_user(target_id)
         if user_db and user_db["status"] == "active":
@@ -193,10 +237,16 @@ class AuditAcceptModal(disnake.ui.Modal):
                 ephemeral=True
             )
             return
+        if not link_user_parent(target.id, performer.id):
+            await interaction.followup.send(components=[v2_msg("Не удалось записать подчинение. Принятие остановлено.")], ephemeral=True)
+            return
         bot_member = guild.get_member(interaction.client.user.id)
         from utils.helpers import sync_user_roles_and_nickname
-        issued_roles, removed_roles, errors = await sync_user_roles_and_nickname(target, guild, rank_val, bot_member)
-        add_audit_record(
+        issued_roles, removed_roles, errors = await sync_user_roles_and_nickname(
+            target, guild, rank_val, bot_member,
+            reason=discord_reason("Принять", performer.id, target.id),
+        )
+        if not add_audit_record(
             action="Принять",
             target_user_id=target.id,
             target_user_name=str(target),
@@ -209,8 +259,11 @@ class AuditAcceptModal(disnake.ui.Modal):
             performed_by_name=str(performer),
             issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
             removed_roles="Нет"
-        )
+        ):
+            errors.append("Запись аудита не сохранена")
         add_or_update_user(target.id, target.display_name, static_id_val, rank_val, "active")
+        if not link_user_parent(target.id, performer.id):
+            errors.append("Не удалось записать подчинение")
         audit_reason = method_val
         if reason_val:
             audit_reason += f" ({reason_val})"
@@ -313,12 +366,32 @@ class AuditDismissReasonModal(disnake.ui.Modal):
         if not session:
             await interaction.followup.send(components=[v2_msg("Сессия истекла.")], ephemeral=True)
             return
+        if not can_manage_audit(performer):
+            await interaction.followup.send(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+            return
+        channel_error = _audit_channel_error(interaction)
+        if channel_error:
+            await interaction.followup.send(components=[v2_msg(channel_error)], ephemeral=True)
+            return
         target_id = session["target_id"]
+        if performer.id == target_id:
+            await interaction.followup.send(components=[v2_msg("Нельзя уволить самого себя.")], ephemeral=True)
+            return
         target = guild.get_member(target_id)
         if not target:
             await interaction.followup.send(components=[v2_msg("Сотрудник не найден.")], ephemeral=True)
             return
+        tree_block = command_refusal(performer.id, target.id, actor_is_ss=can_manage_audit(performer))
+        if tree_block:
+            await interaction.followup.send(components=[v2_msg(tree_block)], ephemeral=True)
+            return
         user_db = get_user(target_id)
+        penalty = punitive_refusal(
+            performer, guild, target, target.id, (user_db or {}).get("rank")
+        )
+        if penalty:
+            await interaction.followup.send(components=[v2_msg(penalty)], ephemeral=True)
+            return
         static_id_input = interaction.text_values.get("static_id")
         if static_id_input and user_db:
             static_id = static_id_input.strip()
@@ -326,41 +399,14 @@ class AuditDismissReasonModal(disnake.ui.Modal):
             session["static_id"] = static_id
         else:
             static_id = user_db["static_id"] if user_db else "Не указан"
+        role_reason = discord_reason("Уволить", performer.id, target.id)
         bot_member = guild.get_member(interaction.client.user.id)
-        errors = []
-        removed_roles_list = []
-        cleanup_ids = settings.roles_to_cleanup_ids
-        cleanup_names = settings.roles_to_cleanup_names
-        extra_cleanup_ids = set()
-        if settings.divider_position_id: extra_cleanup_ids.add(settings.divider_position_id)
-        if settings.divider_department_id: extra_cleanup_ids.add(settings.divider_department_id)
-        if settings.divider_rank_id: extra_cleanup_ids.add(settings.divider_rank_id)
-        if settings.divider_access_id: extra_cleanup_ids.add(settings.divider_access_id)
-        extra_cleanup_ids.update(settings.department_role_ids.values())
-        extra_cleanup_ids.update(settings.obsolete_department_role_ids)
-        for role in target.roles:
-            is_cleanup = False
-            if cleanup_ids and role.id in cleanup_ids:
-                is_cleanup = True
-            elif role.name in cleanup_names:
-                is_cleanup = True
-            elif role.id in extra_cleanup_ids:
-                is_cleanup = True
-            elif role.id in (settings.base_role_id, settings.cadet_role_id):
-                is_cleanup = True
-            if role.id in settings.ranks_map.values():
-                is_cleanup = True
-            if is_cleanup and can_manage_role(bot_member, role):
-                try:
-                    await target.remove_roles(role)
-                    removed_roles_list.append(clean_role_name(role.name))
-                except Exception as exc:
-                    errors.append(f"{role.name}: {exc}")
+        removed_roles_list, errors = await strip_service_roles(target, guild, bot_member, reason=role_reason)
         fired_role = guild.get_role(settings.fired_role_id)
         issued_roles_list = []
         if fired_role and fired_role not in target.roles and can_manage_role(bot_member, fired_role):
             try:
-                await target.add_roles(fired_role)
+                await target.add_roles(fired_role, reason=role_reason)
                 issued_roles_list.append(clean_role_name(fired_role.name))
             except Exception as exc:
                 errors.append(f"Уволен: {exc}")
@@ -377,7 +423,7 @@ class AuditDismissReasonModal(disnake.ui.Modal):
             available = 32 - len("Уволен | ")
             fired_nick = f"Уволен | {base_name[:available]}"
         try:
-            await target.edit(nick=fired_nick)
+            await target.edit(nick=fired_nick, reason=role_reason)
         except Exception as exc:
             errors.append(f"Ошибка изменения ника: {exc}")
         add_audit_record(
@@ -394,7 +440,7 @@ class AuditDismissReasonModal(disnake.ui.Modal):
             issued_roles=", ".join(issued_roles_list) if issued_roles_list else "Нет",
             removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет"
         )
-        set_user_status(target.id, "fired")
+        release_user(target.id)
 
         bl_decision = interaction.text_values.get("bl_decision", "").strip().lower()
         want_bl = bl_decision in ("да", "yes", "д", "y", "+")
@@ -497,8 +543,25 @@ class AuditPromoteDemoteReasonModal(disnake.ui.Modal):
                 ephemeral=True
             )
             return
+        if not can_manage_audit(performer):
+            await interaction.followup.send(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+            return
+        channel_error = _audit_channel_error(interaction)
+        if channel_error:
+            await interaction.followup.send(components=[v2_msg(channel_error)], ephemeral=True)
+            return
         target_id = session["target_id"]
-        new_rank = session.get("new_rank", "")
+        if performer.id == target_id:
+            await interaction.followup.send(components=[v2_msg("Нельзя менять звание самому себе.")], ephemeral=True)
+            return
+        new_rank = canonical_rank(session.get("new_rank", ""))
+        if not new_rank:
+            await interaction.followup.send(components=[v2_msg("Звание не из списка. Роль не выдана.")], ephemeral=True)
+            return
+        refusal = rank_grant_refusal(performer, new_rank, guild)
+        if refusal:
+            await interaction.followup.send(components=[v2_msg(refusal)], ephemeral=True)
+            return
         static_id_input = interaction.text_values.get("static_id")
         if static_id_input:
             session["static_id"] = static_id_input.strip()
@@ -512,9 +575,30 @@ class AuditPromoteDemoteReasonModal(disnake.ui.Modal):
         if not target:
             await interaction.followup.send(components=[v2_msg("Сотрудник не найден.")], ephemeral=True)
             return
+        tree_block = command_refusal(performer.id, target.id, actor_is_ss=can_manage_audit(performer))
+        if tree_block:
+            await interaction.followup.send(components=[v2_msg(tree_block)], ephemeral=True)
+            return
+        target_rank = member_rank_name(target, guild)
+        target_index = settings.ranks.index(target_rank) if target_rank else -1
+        new_index = settings.ranks.index(new_rank)
+        if action == "Promote" and (target_index < 0 or new_index <= target_index):
+            await interaction.followup.send(components=[v2_msg("Повышение не совпадает с текущей ролью звания.")], ephemeral=True)
+            return
+        if action == "Promote":
+            notice = promotion_cooldown_notice(target.id, old_rank)
+            if notice:
+                await interaction.followup.send(components=[v2_msg(notice)], ephemeral=True)
+                return
+        if action == "Demote" and (target_index < 0 or new_index >= target_index):
+            await interaction.followup.send(components=[v2_msg("Понижение не совпадает с текущей ролью звания.")], ephemeral=True)
+            return
         bot_member = guild.get_member(interaction.client.user.id)
         from utils.helpers import sync_user_roles_and_nickname
-        issued_roles, removed_roles_list, errors = await sync_user_roles_and_nickname(target, guild, new_rank, bot_member)
+        issued_roles, removed_roles_list, errors = await sync_user_roles_and_nickname(
+            target, guild, new_rank, bot_member,
+            reason=discord_reason("Звание", performer.id, target.id),
+        )
         action_verb = "повышает" if action == "Promote" else "понижает"
         audit_action = "Повысить" if action == "Promote" else "Понизить"
         add_audit_record(
@@ -622,13 +706,11 @@ class AuditDemoteUserSelectView(disnake.ui.View):
             await interaction.response.send_message(components=[v2_msg("Пользователь не является сотрудником (отсутствует базовая роль).")], ephemeral=True)
             return
         
-        current_rank = user_db.get("rank", "Не указано") or "Не указано"
+        current_rank = member_rank_name(target, interaction.guild) or "Не указано"
         static_id = user_db.get("static_id", "Не указан") or "Не указан"
         nickname = user_db.get("nickname", target.display_name) or target.display_name
         
-        idx = -1
-        if current_rank in settings.ranks:
-            idx = settings.ranks.index(current_rank)
+        idx = settings.ranks.index(current_rank) if current_rank in settings.ranks else -1
         if idx <= 0:
             await interaction.response.send_message(components=[v2_msg(f"Невозможно понизить сотрудника со званием '{current_rank}'.")], ephemeral=True)
             return
@@ -722,18 +804,18 @@ class AuditPromoteUserSelectView(disnake.ui.View):
         
         from database import get_last_promotion_time
         
-        current_rank = user_db.get("rank", "Не указано") or "Не указано"
+        current_rank = member_rank_name(target, interaction.guild) or "Не указано"
         static_id = user_db.get("static_id", "Не указан") or "Не указан"
         nickname = user_db.get("nickname", target.display_name) or target.display_name
 
-        target_idx = -1
-        if current_rank in settings.ranks:
-            target_idx = settings.ranks.index(current_rank)
+        target_idx = settings.ranks.index(current_rank) if current_rank in settings.ranks else -1
+        if target_idx < 0:
+            await interaction.response.send_message(
+                components=[v2_msg("У сотрудника нет роли звания. Повышение недоступно.")],
+                ephemeral=True,
+            )
+            return
         performer_rank_idx = get_member_rank_index(interaction.user, interaction.guild)
-        if performer_rank_idx == -1:
-            perf_db = get_user(interaction.user.id)
-            if perf_db and perf_db.get("rank") in settings.ranks:
-                performer_rank_idx = settings.ranks.index(perf_db["rank"])
         if performer_rank_idx == -1:
             await interaction.response.send_message(
                 components=[v2_msg("Не удалось определить ваше звание. Повышение недоступно.")],
@@ -942,7 +1024,17 @@ class AuditTransferReasonModal(disnake.ui.Modal):
         if not session:
             await interaction.followup.send(components=[v2_msg("Сессия истекла.")], ephemeral=True)
             return
+        if not can_manage_audit(performer):
+            await interaction.followup.send(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+            return
+        channel_error = _audit_channel_error(interaction)
+        if channel_error:
+            await interaction.followup.send(components=[v2_msg(channel_error)], ephemeral=True)
+            return
         target_id = session["target_id"]
+        if performer.id == target_id:
+            await interaction.followup.send(components=[v2_msg("Нельзя переводить самого себя.")], ephemeral=True)
+            return
         static_id_input = interaction.text_values.get("static_id")
         if static_id_input:
             session["static_id"] = static_id_input.strip()
@@ -952,14 +1044,27 @@ class AuditTransferReasonModal(disnake.ui.Modal):
         static_id = session["static_id"]
         old_dept = session["old_department"]
         new_dept = session["new_department"]
-        old_rank = session["old_rank"]
+        if new_dept not in list_departments():
+            await interaction.followup.send(components=[v2_msg("Такого отдела нет.")], ephemeral=True)
+            return
         target = guild.get_member(target_id)
         if not target:
             await interaction.followup.send(components=[v2_msg("Сотрудник не найден.")], ephemeral=True)
             return
+        tree_block = command_refusal(performer.id, target.id, actor_is_ss=can_manage_audit(performer))
+        if tree_block:
+            await interaction.followup.send(components=[v2_msg(tree_block)], ephemeral=True)
+            return
+        old_rank = member_rank_name(target, guild)
+        if not old_rank:
+            await interaction.followup.send(components=[v2_msg("У сотрудника нет роли звания. Перевод остановлен.")], ephemeral=True)
+            return
         bot_member = guild.get_member(interaction.client.user.id)
         from utils.helpers import sync_user_roles_and_nickname
-        issued_roles, removed_roles_list, errors = await sync_user_roles_and_nickname(target, guild, old_rank, bot_member, override_dept=new_dept)
+        issued_roles, removed_roles_list, errors = await sync_user_roles_and_nickname(
+            target, guild, old_rank, bot_member, override_dept=new_dept,
+            reason=discord_reason("Перевод", performer.id, target.id),
+        )
         add_audit_record(
             action="Перевод",
             target_user_id=target.id,
@@ -1044,26 +1149,61 @@ class AuditBlacklistAddModal(disnake.ui.Modal):
     
     async def callback(self, interaction: disnake.ModalInteraction):
         await interaction.response.defer(ephemeral=True)
+        if not can_manage_audit(interaction.user):
+            from utils.logging_setup import log_access
+            log_access("blacklist_add", actor_id=interaction.user.id, allowed=False)
+            await interaction.followup.send(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+            return
+        channel_error = _audit_channel_error(interaction)
+        if channel_error:
+            await interaction.followup.send(components=[v2_msg(channel_error)], ephemeral=True)
+            return
         try:
             target_id = int(interaction.text_values["target_id"].strip())
         except ValueError:
             await interaction.followup.send(components=[v2_msg("Неверный формат Discord ID.")], ephemeral=True)
             return
+        if target_id <= 0:
+            await interaction.followup.send(components=[v2_msg("Неверный Discord ID.")], ephemeral=True)
+            return
             
-        reason = interaction.text_values["reason"].strip()
-        duration_str = interaction.text_values.get("duration", "").strip()
-        static_id = interaction.text_values.get("static_id", "").strip() or "Не указан"
-        nickname = interaction.text_values.get("nickname", "").strip()
+        reason = sanitize_user_text(interaction.text_values["reason"])
+        duration_str = sanitize_user_text(interaction.text_values.get("duration", ""))
+        static_id = sanitize_user_text(interaction.text_values.get("static_id", "")) or "Не указан"
+        nickname = sanitize_user_text(interaction.text_values.get("nickname", ""))
+        member = interaction.guild.get_member(target_id)
+        user_db = get_user(target_id)
+        if member is None and user_db is None:
+            await interaction.followup.send(
+                components=[v2_msg("Пользователь не найден на сервере и в кадровой базе.")],
+                ephemeral=True,
+            )
+            return
+        penalty = punitive_refusal(
+            interaction.user,
+            interaction.guild,
+            member,
+            target_id,
+            (user_db or {}).get("rank"),
+        )
+        if penalty:
+            from utils.helpers import report_security
+            await report_security(
+                interaction.guild,
+                f"Отказ ЧС: actor={interaction.user.id} target={target_id}",
+            )
+            await interaction.followup.send(components=[v2_msg(penalty)], ephemeral=True)
+            return
         
         if not nickname:
-            user = interaction.guild.get_member(target_id)
-            if user:
-                nickname = user.display_name
+            if member:
+                nickname = member.display_name
+            elif user_db:
+                nickname = user_db.get("nickname") or "Неизвестно"
             else:
                 nickname = "Неизвестно"
                 
         from utils.helpers import give_blacklist
-        member = interaction.guild.get_member(target_id)
         bl_errors = await give_blacklist(
             interaction.guild,
             member,
@@ -1099,18 +1239,47 @@ class AuditBlacklistRemoveModal(disnake.ui.Modal):
         
     async def callback(self, interaction: disnake.ModalInteraction):
         await interaction.response.defer(ephemeral=True)
+        if not can_manage_audit(interaction.user):
+            from utils.logging_setup import log_access
+            log_access("blacklist_remove", actor_id=interaction.user.id, allowed=False)
+            await interaction.followup.send(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+            return
+        channel_error = _audit_channel_error(interaction)
+        if channel_error:
+            await interaction.followup.send(components=[v2_msg(channel_error)], ephemeral=True)
+            return
         try:
             target_id = int(interaction.text_values["target_id"].strip())
         except ValueError:
             await interaction.followup.send(components=[v2_msg("Неверный формат Discord ID.")], ephemeral=True)
             return
             
-        reason = interaction.text_values["reason"].strip()
+        reason = sanitize_user_text(interaction.text_values["reason"])
         
-        from database import is_blacklisted
+        from database import DatabaseCheckError, is_blacklisted
         from utils.helpers import take_blacklist
+        try:
+            listed = is_blacklisted(target_id)
+        except DatabaseCheckError:
+            await interaction.followup.send(
+                components=[v2_msg("Не удалось проверить чёрный список. Действие остановлено.")],
+                ephemeral=True,
+            )
+            return
+        member = interaction.guild.get_member(target_id)
+        user_db = get_user(target_id)
+        penalty = punitive_refusal(
+            interaction.user,
+            interaction.guild,
+            member,
+            target_id,
+            (user_db or {}).get("rank"),
+        )
+        if penalty:
+            await interaction.followup.send(components=[v2_msg(penalty)], ephemeral=True)
+            return
         
-        if not is_blacklisted(target_id):
+        if not listed:
             await interaction.followup.send(components=[v2_msg(f"Пользователь <@{target_id}> не состоит в ЧС.")], ephemeral=True)
             return
             
@@ -1142,6 +1311,15 @@ class AuditActionView(disnake.ui.View):
         custom_id="audit_action_select"
     )
     async def select_callback(self, select: disnake.ui.Select, interaction: disnake.MessageInteraction):
+        if not can_manage_audit(interaction.user):
+            from utils.logging_setup import log_access
+            log_access("audit_menu", actor_id=interaction.user.id, allowed=False)
+            await interaction.response.send_message(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+            return
+        channel_error = _audit_channel_error(interaction)
+        if channel_error:
+            await interaction.response.send_message(components=[v2_msg(channel_error)], ephemeral=True)
+            return
         selected_value = select.values[0]
         if selected_value == "BlacklistAdd":
             await interaction.response.send_modal(AuditBlacklistAddModal())
@@ -1185,6 +1363,13 @@ class AuditCog(commands.Cog):
     @commands.Cog.listener()
     async def on_message_interaction(self, interaction: disnake.MessageInteraction):
         if interaction.data.custom_id != "audit_select_department_persistent":
+            return
+        if not can_manage_audit(interaction.user):
+            await interaction.response.send_message(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+            return
+        channel_error = _audit_channel_error(interaction)
+        if channel_error:
+            await interaction.response.send_message(components=[v2_msg(channel_error)], ephemeral=True)
             return
         session = _get_audit_session(interaction.user.id, interaction.guild.id)
         if not session:

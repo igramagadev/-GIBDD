@@ -1,6 +1,7 @@
 .env
 bot_database.db
 database.sqlite
+data
 __pycache__
 .git
 logs

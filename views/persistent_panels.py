@@ -2,7 +2,7 @@ import disnake
 from disnake import ui
 
 from config.settings import settings
-from utils.helpers import can_manage_audit, v2_msg
+from utils.helpers import can_manage_audit, channel_matches, v2_msg
 from utils.interaction_guard import interaction_guard
 
 class ApplicationPanelActions(ui.View):
@@ -15,6 +15,12 @@ class ApplicationPanelActions(ui.View):
         custom_id="panel:application:submit",
     )
     async def apply_button(self, button: ui.Button, interaction: disnake.MessageInteraction) -> None:
+        if not channel_matches(interaction, settings.application_panel_channel_id):
+            await interaction.response.send_message(
+                components=[v2_msg("Заявку можно подать только через панель в её канале.")],
+                ephemeral=True,
+            )
+            return
         remaining = interaction_guard.check_cooldown(
             interaction.user.id, "panel:application", settings.button_cooldown_seconds
         )
@@ -25,12 +31,13 @@ class ApplicationPanelActions(ui.View):
             )
             return
 
-        from database import is_blacklisted
+        from utils.helpers import blacklist_block_message
         from cogs.applications import ApplicationModal
 
-        if is_blacklisted(interaction.user.id):
+        blocked = blacklist_block_message(interaction.user.id)
+        if blocked:
             await interaction.response.send_message(
-                components=[v2_msg(" Вы внесены в Чёрный Список (ЧС) и не можете отправлять заявки!")],
+                components=[v2_msg(blocked)],
                 ephemeral=True,
             )
             return
@@ -43,6 +50,12 @@ class ApplicationPanelActions(ui.View):
         custom_id="panel:application:other_org",
     )
     async def other_org_button(self, button: ui.Button, interaction: disnake.MessageInteraction) -> None:
+        if not channel_matches(interaction, settings.application_panel_channel_id):
+            await interaction.response.send_message(
+                components=[v2_msg("Заявку можно подать только через панель в её канале.")],
+                ephemeral=True,
+            )
+            return
         remaining = interaction_guard.check_cooldown(
             interaction.user.id, "panel:application_org", settings.button_cooldown_seconds
         )
@@ -53,12 +66,13 @@ class ApplicationPanelActions(ui.View):
             )
             return
 
-        from database import is_blacklisted
+        from utils.helpers import blacklist_block_message
         from cogs.applications import OtherOrgModal
 
-        if is_blacklisted(interaction.user.id):
+        blocked = blacklist_block_message(interaction.user.id)
+        if blocked:
             await interaction.response.send_message(
-                components=[v2_msg(" Вы внесены в Чёрный Список (ЧС) и не можете отправлять заявки!")],
+                components=[v2_msg(blocked)],
                 ephemeral=True,
             )
             return
@@ -75,6 +89,12 @@ class ResignationPanelActions(ui.View):
         custom_id="panel:resignation:submit",
     )
     async def resign_button(self, button: ui.Button, interaction: disnake.MessageInteraction) -> None:
+        if not channel_matches(interaction, settings.resignation_panel_channel_id):
+            await interaction.response.send_message(
+                components=[v2_msg("Заявление можно подать только через панель в её канале.")],
+                ephemeral=True,
+            )
+            return
         remaining = interaction_guard.check_cooldown(
             interaction.user.id, "panel:resignation", settings.button_cooldown_seconds
         )
@@ -108,6 +128,12 @@ class AuditPanelActions(ui.View):
         custom_id="panel:audit:open",
     )
     async def audit_button(self, button: ui.Button, interaction: disnake.MessageInteraction) -> None:
+        if not channel_matches(interaction, settings.audit_panel_channel_id):
+            await interaction.response.send_message(
+                components=[v2_msg("Кадровый аудит доступен только в канале панели.")],
+                ephemeral=True,
+            )
+            return
         if not can_manage_audit(interaction.user):
             await interaction.response.send_message(components=[v2_msg("У вас нет прав для кадрового аудита.")], ephemeral=True)
             return
@@ -147,6 +173,12 @@ class StaffRequestPanelActions(ui.View):
     )
     async def report_button(self, button: ui.Button, interaction: disnake.MessageInteraction) -> None:
         from cogs.staff_requests import can_submit_request, StaffRequestUserSelectView
+        if not channel_matches(interaction, settings.staff_requests_panel_channel_id):
+            await interaction.response.send_message(
+                components=[v2_msg("Рапорт можно подать только через панель в её канале.")],
+                ephemeral=True,
+            )
+            return
 
         if not can_submit_request(interaction.user):
             await interaction.response.send_message(

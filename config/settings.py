@@ -49,8 +49,10 @@ def _str_int_dict_env(name: str, default: dict[str, int]) -> dict[str, int]:
             k, v = item.split(":", 1)
             try:
                 result[k.strip()] = int(v.strip())
-            except ValueError:
-                pass
+            except ValueError as exc:
+                raise ValueError(
+                    f"Переменная {name}: значение {v!r} для ключа {k!r} должно быть числом"
+                ) from exc
     return result
 
 _DEFAULT_ROLES_TO_CLEANUP = [
@@ -139,6 +141,7 @@ class Settings:
     )
 
     leader_id: int = field(default_factory=lambda: _int_env("LEADER_ID", 0))
+    guild_id: int = field(default_factory=lambda: _int_env("GUILD_ID", 0))
 
     cmdr_1_role_id: int = field(default_factory=lambda: _int_env("CMDR_1_ROLE_ID", 0))
     cmdr_2_role_id: int = field(default_factory=lambda: _int_env("CMDR_2_ROLE_ID", 0))
@@ -165,7 +168,16 @@ class Settings:
     )
 
     button_cooldown_seconds: float = field(
-        default_factory=lambda: _int_env("BUTTON_COOLDOWN_SECONDS", 3) / 1 or 3.0
+        default_factory=lambda: float(_int_env("BUTTON_COOLDOWN_SECONDS", 3) or 3)
+    )
+    application_daily_limit: int = field(
+        default_factory=lambda: _int_env("APPLICATION_DAILY_LIMIT", 3)
+    )
+    resignation_daily_limit: int = field(
+        default_factory=lambda: _int_env("RESIGNATION_DAILY_LIMIT", 2)
+    )
+    staff_request_daily_limit: int = field(
+        default_factory=lambda: _int_env("STAFF_REQUEST_DAILY_LIMIT", 20)
     )
 
     roles_to_cleanup_names: list[str] = field(
@@ -195,14 +207,33 @@ class Settings:
         default_factory=lambda: _str_int_dict_env("DEPARTMENT_ROLE_IDS", {})
     )
     obsolete_department_role_ids: list[int] = field(
-        default_factory=lambda: _int_list_env(
-            "OBSOLETE_DEPARTMENT_ROLE_IDS",
-            [1489011609316753430, 1500573367311401193],
-        )
+        default_factory=lambda: _int_list_env("OBSOLETE_DEPARTMENT_ROLE_IDS", [])
     )
+
+    def startup_errors(self) -> list[str]:
+        errors: list[str] = []
+        if not self.discord_token:
+            errors.append("DISCORD_BOT_TOKEN не задан")
+        if self.guild_id == 0:
+            errors.append("GUILD_ID не задан — бот не знает, какой сервер обслуживать")
+        if self.audit_panel_channel_id == 0:
+            errors.append("AUDIT_PANEL_CHANNEL_ID не задан")
+        if self.audit_log_channel_id == 0:
+            errors.append("AUDIT_LOG_CHANNEL_ID не задан")
+        if self.base_role_id == 0:
+            errors.append("BASE_ROLE_ID не задан")
+        if self.ss_role_id == 0 and self.leader_id == 0:
+            errors.append("Нужен SS_ROLE_ID или LEADER_ID")
+        if not self.ranks:
+            errors.append("RANKS не задан")
+        if not self.ranks_map:
+            errors.append("RANKS_MAP не задан")
+        return errors
 
     def validate(self) -> list[str]:
         warnings: list[str] = []
+        if self.guild_id == 0:
+            warnings.append("GUILD_ID не задан")
         if not self.discord_token:
             warnings.append("DISCORD_BOT_TOKEN не задан")
         if self.application_panel_channel_id == 0:

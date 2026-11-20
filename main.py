@@ -5,8 +5,8 @@ import disnake
 from disnake.ext import commands
 
 from config.settings import settings
-from database import init_db
-from utils.logging_setup import setup_logging
+from database import checkpoint_db, init_db, reopen_stuck_claims
+from utils.logging_setup import log_access, setup_logging
 from views.persistent_panels import PERSISTENT_VIEWS
 
 setup_logging()
@@ -18,12 +18,39 @@ COGS = (
     "cogs.staff_requests",
 )
 
+def install_guild_gate(bot: commands.Bot) -> None:
+    state = bot._connection
+    original = state.parse_interaction_create
+
+    def parse_interaction_create(data: dict) -> None:
+        raw_guild = data.get("guild_id")
+        guild_id = int(raw_guild) if raw_guild else 0
+        if guild_id == settings.guild_id:
+            original(data)
+            return
+        user_id = int((data.get("member") or data.get("user") or {}).get("id") or 0)
+        log_access("foreign_guild", actor_id=user_id, allowed=False, detail=str(guild_id))
+        asyncio.get_running_loop().create_task(_reject_foreign_interaction(bot, data))
+
+    state.parse_interaction_create = parse_interaction_create
+
+async def _reject_foreign_interaction(bot: commands.Bot, data: dict) -> None:
+    try:
+        await bot.http.create_interaction_response(
+            int(data["id"]),
+            data["token"],
+            type=disnake.InteractionResponseType.channel_message,
+            data={"content": "Бот обслуживает только один сервер.", "flags": 64},
+        )
+    except Exception:
+        logger.exception("Не удалось отклонить interaction чужого сервера")
+
 class GibddBot(commands.Bot):
     def __init__(self) -> None:
         intents = disnake.Intents.default()
         intents.members = True
-        intents.message_content = True
-        super().__init__(command_prefix="!", intents=intents)
+        intents.message_content = False
+        super().__init__(command_prefix=commands.when_mentioned, intents=intents)
         self._panels_initialized = False
 
     def setup_bot(self) -> None:
@@ -43,8 +70,9 @@ class GibddBot(commands.Bot):
         self.add_view(ApplicationActionView())
         self.add_view(ResignationActionView())
 
-        from cogs.staff_requests import StaffRequestApprovalView
+        from cogs.staff_requests import StaffBlacklistConfirmView, StaffRequestApprovalView
         self.add_view(StaffRequestApprovalView())
+        self.add_view(StaffBlacklistConfirmView())
 
         from cogs.audit import (
             AuditActionView,
@@ -58,12 +86,33 @@ class GibddBot(commands.Bot):
         self.add_view(AuditPromoteUserSelectView())
         self.add_view(AuditAcceptUserSelectView())
         self.add_view(AuditDismissUserSelectView())
+        install_guild_gate(self)
+        applications, requests = reopen_stuck_claims(None)
+        if applications or requests:
+            logger.warning(
+                "При запуске возвращены зависшие заявки: %s, рапорты: %s",
+                applications,
+                requests,
+            )
+
+    async def close(self) -> None:
+        checkpoint_db()
+        await super().close()
 
     async def on_ready(self) -> None:
         logger.info("%s запущен (ID: %s), серверов: %d", self.user, self.user.id, len(self.guilds))
 
         for warning in settings.validate():
             logger.warning("Конфиг: %s", warning)
+
+        for guild in list(self.guilds):
+            if guild.id == settings.guild_id:
+                continue
+            log_access("foreign_guild", actor_id=0, allowed=False, detail=str(guild.id))
+            try:
+                await guild.leave()
+            except Exception:
+                logger.exception("Не удалось выйти с сервера %s", guild.id)
 
         if self._panels_initialized:
             return
@@ -90,7 +139,8 @@ class GibddBot(commands.Bot):
     async def _roster_update_loop(self) -> None:
         await self.wait_until_ready()
         while not self.is_closed():
-            for guild in self.guilds:
+            guild = self.get_guild(settings.guild_id)
+            if guild is not None:
                 try:
                     from utils.roster_generator import update_blacklist_roster, update_cpps_roster
                     await update_cpps_roster(guild)
@@ -99,8 +149,17 @@ class GibddBot(commands.Bot):
                     logger.exception("Ошибка обновления состава: %s", exc)
             await asyncio.sleep(1800)
 
+    async def on_guild_join(self, guild: disnake.Guild) -> None:
+        if guild.id == settings.guild_id:
+            return
+        log_access("foreign_guild_join", actor_id=0, allowed=False, detail=str(guild.id))
+        try:
+            await guild.leave()
+        except Exception:
+            logger.exception("Не удалось выйти с сервера %s", guild.id)
+
     async def on_error(self, event: str, *args, **kwargs) -> None:
-        logger.exception("Ошибка в событии %s: args=%s kwargs=%s", event, args, kwargs)
+        logger.exception("Ошибка в событии %s", event)
 
     async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
         if isinstance(error, commands.CommandNotFound):
@@ -109,8 +168,10 @@ class GibddBot(commands.Bot):
 
 async def main():
     logger.info("Инициализация бота...")
-    if not settings.discord_token:
-        logger.error("Токен не настроен. Укажите DISCORD_BOT_TOKEN в .env")
+    startup_errors = settings.startup_errors()
+    if startup_errors:
+        for item in startup_errors:
+            logger.error("Конфиг: %s", item)
         return
 
     bot = GibddBot()
@@ -118,8 +179,9 @@ async def main():
     try:
         logger.info("Запуск бота и подключение к Discord API...")
         await bot.start(settings.discord_token)
-    except KeyboardInterrupt:
-        await bot.close()
+    finally:
+        if not bot.is_closed():
+            await bot.close()
 
 if __name__ == "__main__":
     try:

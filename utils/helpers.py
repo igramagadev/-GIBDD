@@ -9,6 +9,10 @@ import disnake
 from config.settings import settings, MIN_MANAGE_RANK, SERGEANT_RANK
 
 logger = logging.getLogger("bot.helpers")
+_MENTION_MARKUP = re.compile(r"<@[!&]?[0-9]+>")
+_HIDDEN_CHARS = re.compile(
+    r"[\u0000-\u0008\u000b-\u001f\u007f\u200c-\u200f\u202a-\u202e\u2066-\u2069\ufeff]"
+)
 
 SEPARATE_BATTALION = "1-й Отдельный Батальон"
 SECOND_BATTALION = "2-й Отдельный Батальон"
@@ -150,7 +154,8 @@ def has_staff_role(member: disnake.Member, guild: disnake.Guild) -> bool:
     return staff_role in member.roles
 
 def promotion_cooldown_deadline(last_promo: datetime.datetime, rank: str, now: datetime.datetime | None = None) -> datetime.datetime | None:
-    if (rank or "").strip().casefold() == "рядовой":
+    lowest = settings.ranks[0].strip().casefold() if settings.ranks else ""
+    if lowest and (rank or "").strip().casefold() == lowest:
         return None
     msk = datetime.timezone(datetime.timedelta(hours=3))
     if last_promo.tzinfo is None:
@@ -166,8 +171,11 @@ def promotion_cooldown_deadline(last_promo: datetime.datetime, rank: str, now: d
     return midnight
 
 def promotion_cooldown_notice(user_id: int, rank: str) -> str:
-    from database import get_last_promotion_time
-    last_promo = get_last_promotion_time(user_id)
+    from database import DatabaseCheckError, get_last_promotion_time
+    try:
+        last_promo = get_last_promotion_time(user_id)
+    except DatabaseCheckError:
+        return "Не удалось проверить кулдаун повышения. Действие остановлено."
     if last_promo is None:
         return ""
     deadline = promotion_cooldown_deadline(last_promo, rank)
@@ -200,15 +208,14 @@ def get_member_rank_index(member: disnake.Member, guild: disnake.Guild | None = 
     target_guild = guild or getattr(member, "guild", None)
     for idx in range(len(ranks) - 1, -1, -1):
         rank_name = ranks[idx]
-        if target_guild:
-            role_id = settings.ranks_map.get(rank_name)
-            if role_id:
-                role = target_guild.get_role(role_id)
-                if role and role in member.roles:
-                    return idx
-        for role in member.roles:
-            if role.name.strip().lower() == rank_name.strip().lower():
-                return idx
+        if not target_guild:
+            continue
+        role_id = settings.ranks_map.get(rank_name)
+        if not role_id:
+            continue
+        role = target_guild.get_role(role_id)
+        if role and role in member.roles:
+            return idx
     return -1
 
 def can_manage_staff(member: disnake.Member, guild: disnake.Guild) -> bool:
@@ -229,6 +236,12 @@ def is_ss(member: disnake.Member) -> bool:
         return False
     return any(r.id == settings.ss_role_id for r in member.roles)
 
+def is_leader(member: disnake.abc.User) -> bool:
+    return bool(settings.leader_id) and member.id == settings.leader_id
+
+def is_senior(member: disnake.Member) -> bool:
+    return is_leader(member) or is_ss(member)
+
 def is_protected_role(role: disnake.Role) -> bool:
 
     if settings.ss_role_id and role.id == settings.ss_role_id:
@@ -241,62 +254,93 @@ def is_protected_role(role: disnake.Role) -> bool:
         role.permissions.administrator,
         role.permissions.manage_guild,
         role.permissions.manage_roles,
+        role.permissions.manage_channels,
+        role.permissions.manage_webhooks,
         role.permissions.ban_members,
+        role.permissions.kick_members,
+        role.permissions.moderate_members,
+        role.permissions.mention_everyone,
     )
     if any(dangerous_perms):
         return True
 
     return False
 
+def role_can_be_granted(bot_member: disnake.Member | None, role: disnake.Role | None) -> bool:
+    return can_manage_role(bot_member, role) and not is_protected_role(role)
+
 def can_manage_applications(member: disnake.Member, guild: disnake.Guild | None = None) -> bool:
-    if is_ss(member):
-        return True
-
-    target_guild = guild or getattr(member, "guild", None)
-    rank_idx = get_member_rank_index(member, target_guild)
-    captain_idx = get_rank_index(MIN_MANAGE_RANK)
-    if rank_idx != -1 and captain_idx != -1 and rank_idx >= captain_idx:
-        return True
-
-    cpps_roles = frozenset({
-        "преподаватель", "цппс",
-        "начальник цппс", "зам. начальника цппс",
-        "заместитель начальника цппс",
-    })
-    for role in member.roles:
-        name_lower = role.name.strip().lower()
-        if name_lower in cpps_roles:
-            return True
-
-    return False
+    return is_senior(member)
 
 def can_manage_audit(member: disnake.Member) -> bool:
-    return is_ss(member)
+    return is_senior(member)
 
 def can_manage_resignations(member: disnake.Member) -> bool:
-    return is_ss(member)
+    return is_senior(member)
 
 def get_staff_title(member: disnake.Member, guild: disnake.Guild) -> str:
     ranks = settings.ranks
     for idx in range(len(ranks) - 1, -1, -1):
         rank_name = ranks[idx]
         role_id = settings.ranks_map.get(rank_name)
-        if role_id:
-            role = guild.get_role(role_id)
-            if role and role in member.roles:
-                return f"{rank_name} {member.display_name}"
-        else:
-            for role in member.roles:
-                if role.name.strip().lower() == rank_name.strip().lower():
-                    return f"{rank_name} {member.display_name}"
+        if not role_id:
+            continue
+        role = guild.get_role(role_id)
+        if role and role in member.roles:
+            return f"{rank_name} {member.display_name}"
     return member.display_name
 
+_RANK_ALIASES = {
+    "мл. сержант": "младший сержант",
+    "мл.сержант": "младший сержант",
+    "мл.сержант полиции": "младший сержант",
+    "ст. сержант": "старший сержант",
+    "ст.сержант": "старший сержант",
+    "ст. прапорщик": "старший прапорщик",
+    "ст.прапорщик": "старший прапорщик",
+    "мл. лейтенант": "младший лейтенант",
+    "мл.лейтенант": "младший лейтенант",
+    "ст. лейтенант": "старший лейтенант",
+    "ст.лейтенант": "старший лейтенант",
+}
+
+def canonical_rank(rank_name: str | None) -> str | None:
+    cleaned = (rank_name or "").strip().lower()
+    if not cleaned:
+        return None
+    cleaned = _RANK_ALIASES.get(cleaned, cleaned)
+    for rank in settings.ranks:
+        if rank.strip().lower() == cleaned:
+            return rank
+    return None
+
 def get_rank_index(rank_name: str) -> int:
-    cleaned = rank_name.strip().lower()
-    for i, r in enumerate(settings.ranks):
-        if r.strip().lower() == cleaned:
-            return i
+    official = canonical_rank(rank_name)
+    if not official:
+        return -1
+    for index, rank in enumerate(settings.ranks):
+        if rank == official:
+            return index
     return -1
+
+def member_rank_name(member: disnake.Member, guild: disnake.Guild | None = None) -> str | None:
+    index = get_member_rank_index(member, guild)
+    if index < 0:
+        return None
+    return settings.ranks[index]
+
+def rank_grant_refusal(member: disnake.Member, rank_name: str, guild: disnake.Guild | None = None) -> str | None:
+    official = canonical_rank(rank_name)
+    if not official:
+        return "Звание не из списка. Роль не выдана."
+    if is_leader(member):
+        return None
+    performer_index = get_member_rank_index(member, guild or getattr(member, "guild", None))
+    if performer_index < 0:
+        return "У вас нет роли звания. Выдать роль нельзя."
+    if get_rank_index(official) > performer_index:
+        return "Нельзя выдать звание выше своего."
+    return None
 
 def is_rank_sergeant_or_above(rank_name: str) -> bool:
     sgt_idx = get_rank_index(SERGEANT_RANK)
@@ -307,7 +351,11 @@ def is_rank_sergeant_or_above(rank_name: str) -> bool:
 
 async def send_dm(user: disnake.abc.User, embed: disnake.Embed = None, components: list = None) -> bool:
     try:
-        await user.send(embed=embed, components=components)
+        await user.send(
+            embed=embed,
+            components=components,
+            allowed_mentions=disnake.AllowedMentions.none(),
+        )
         return True
     except (disnake.Forbidden, disnake.HTTPException):
         return False
@@ -328,14 +376,141 @@ def status_nick(prefix: str, name: str) -> str:
         return f"{prefix} | {base[:room]}"
     return prefix[:32]
 
-async def send_notice(channel, text: str) -> None:
+def sanitize_user_text(text: str) -> str:
+    cleaned = _HIDDEN_CHARS.sub("", text or "")
+    cleaned = cleaned.replace("`", "")
+    cleaned = _MENTION_MARKUP.sub(lambda match: match.group(0).replace("@", "@\u200b"), cleaned)
+    return (
+        cleaned
+        .replace("@everyone", "@\u200beveryone")
+        .replace("@here", "@\u200bhere")
+        .strip()
+    )
+
+
+def discord_reason(action: str, actor_id: int, target_id: int = 0) -> str:
+    text = f"{action} actor:{actor_id}"
+    if target_id:
+        text += f" target:{target_id}"
+    return text[:512]
+
+
+def channel_matches(interaction, *allowed: int) -> bool:
+    channel = getattr(interaction, "channel", None)
+    found = set()
+    channel_id = getattr(channel, "id", None)
+    if channel_id:
+        found.add(int(channel_id))
+    parent_id = getattr(channel, "parent_id", None)
+    if parent_id:
+        found.add(int(parent_id))
+    allowed_ids = {item for item in allowed if item}
+    return bool(allowed_ids) and bool(found & allowed_ids)
+
+
+def official_method(value: str) -> str | None:
+    cleaned = (value or "").strip()
+    if not cleaned:
+        return None
+    for name in settings.application_methods:
+        if name.casefold() == cleaned.casefold():
+            return name
+    return None
+
+
+def rank_ceiling_refusal(
+    actor_index: int,
+    target_index: int,
+    *,
+    actor_is_leader: bool,
+    target_is_leader: bool,
+) -> str | None:
+    if target_is_leader and not actor_is_leader:
+        return "Лидер защищён от увольнения и чёрного списка."
+    if actor_is_leader:
+        return None
+    if actor_index < 0:
+        return "У вас нет роли звания. Действие остановлено."
+    if target_index > actor_index:
+        return "Нельзя применить взыскание к званию выше своего."
+    return None
+
+
+def punitive_refusal(
+    actor: disnake.Member,
+    guild: disnake.Guild | None,
+    target: disnake.Member | None,
+    target_id: int,
+    stored_rank: str | None = None,
+) -> str | None:
+    actor_index = get_member_rank_index(actor, guild) if guild is not None else -1
+    target_index = -1
+    if target is not None and guild is not None:
+        target_index = get_member_rank_index(target, guild)
+    if target_index < 0 and stored_rank:
+        target_index = get_rank_index(stored_rank)
+    return rank_ceiling_refusal(
+        actor_index,
+        target_index,
+        actor_is_leader=is_leader(actor),
+        target_is_leader=bool(settings.leader_id) and target_id == settings.leader_id,
+    )
+
+
+def blacklist_block_message(user_id: int) -> str | None:
+    from database import DatabaseCheckError, is_blacklisted
+    try:
+        listed = is_blacklisted(user_id)
+    except DatabaseCheckError:
+        return "Не удалось проверить чёрный список. Действие остановлено."
+    if listed:
+        return "Пользователь в Чёрном Списке. Обработка остановлена."
+    return None
+
+
+def intake_limit_message(kind: str, user_id: int) -> str | None:
+    from database import DatabaseCheckError, count_recent
+    limits = {
+        "application": settings.application_daily_limit,
+        "resignation": settings.resignation_daily_limit,
+        "staff": settings.staff_request_daily_limit,
+    }
+    limit = limits.get(kind, 0)
+    if limit <= 0:
+        return None
+    try:
+        count = count_recent(kind, user_id, 24)
+    except DatabaseCheckError:
+        return "Не удалось проверить лимит отправок. Действие остановлено."
+    if count >= limit:
+        return f"Лимит на 24 часа исчерпан ({limit})."
+    return None
+
+
+async def report_security(guild: disnake.Guild | None, text: str) -> None:
+    logger.warning("БЕЗОПАСНОСТЬ | %s", text)
+    if guild is None or not settings.audit_log_channel_id:
+        return
+    channel = guild.get_channel(settings.audit_log_channel_id)
+    if channel is None:
+        try:
+            channel = await guild.fetch_channel(settings.audit_log_channel_id)
+        except Exception:
+            logger.exception("Канал аудита недоступен для сигнала безопасности")
+            return
+    try:
+        await send_notice(channel, sanitize_user_text(text)[:1500])
+    except Exception:
+        logger.exception("Не удалось отправить сигнал безопасности")
+
+async def send_notice(channel, text: str, *, mentions: disnake.AllowedMentions | None = None) -> None:
     container = disnake.ui.Container(
         disnake.ui.TextDisplay(text[:4000]),
         accent_colour=disnake.Colour(0x2C2F33),
     )
     await channel.send(
         components=[container],
-        allowed_mentions=disnake.AllowedMentions(everyone=False, users=True, roles=True),
+        allowed_mentions=mentions or disnake.AllowedMentions.none(),
     )
 
 async def _blacklist_channel(guild: disnake.Guild):
@@ -364,19 +539,14 @@ async def give_blacklist(
     from database import add_to_blacklist
 
     errors: list[str] = []
-    raw_duration = (duration_str or "").strip()
-    permanent_words = {"", "навсегда", "перманентно", "вечно", "бессрочно", "-", "нет"}
-    expires_at = None
-    duration_display = raw_duration or "Навсегда"
-    if raw_duration.lower() in permanent_words:
-        duration_display = "Навсегда"
-    else:
-        parsed = parse_duration(raw_duration)
-        if parsed:
-            expires_at = parsed.isoformat()
-        else:
-            duration_display = "Навсегда"
-            errors.append("Срок ЧС не распознан, запись бессрочная")
+    expires_at_dt, duration_error = blacklist_deadline(duration_str)
+    if duration_error:
+        return [duration_error]
+    expires_at = expires_at_dt.isoformat() if expires_at_dt else None
+    duration_display = "Навсегда" if expires_at_dt is None else duration_str.strip()
+    nickname = sanitize_user_text(nickname)
+    static_id = sanitize_user_text(static_id)
+    reason = sanitize_user_text(reason)
 
     add_to_blacklist(
         user_id=user_id,
@@ -393,16 +563,19 @@ async def give_blacklist(
         role = guild.get_role(settings.blacklist_role_id) if settings.blacklist_role_id else None
         if role is None:
             errors.append("Роль ЧС не найдена")
-        elif can_manage_role(bot_member, role):
+        elif role_can_be_granted(bot_member, role):
             try:
                 if role not in member.roles:
-                    await member.add_roles(role, reason="Чёрный список")
+                    await member.add_roles(role, reason=discord_reason("ЧС", added_by.id, user_id))
             except Exception as exc:
                 errors.append(f"Роль ЧС: {exc}")
         else:
             errors.append("Роль ЧС выше роли бота")
         try:
-            await member.edit(nick=status_nick("Уволен + ЧС", nickname or member.display_name))
+            await member.edit(
+                nick=status_nick("Уволен + ЧС", nickname or member.display_name),
+                reason=discord_reason("ЧС ник", added_by.id, user_id),
+            )
         except Exception as exc:
             errors.append(f"Ник ЧС: {exc}")
 
@@ -421,11 +594,30 @@ async def give_blacklist(
         errors.append("Канал ЧС не найден")
     else:
         try:
-            await send_notice(channel, text)
+            await send_notice(
+                channel,
+                text,
+                mentions=disnake.AllowedMentions(everyone=False, users=False, roles=True),
+            )
         except Exception as exc:
             logger.error("Не удалось отправить уведомление в ЧС: %s", exc)
             errors.append(f"Канал ЧС: {exc}")
+    from database import add_audit_record
+    if not add_audit_record(
+        action="Чёрный список",
+        target_user_id=user_id,
+        target_user_name=nickname or str(user_id),
+        target_static_id=static_id,
+        reason=f"{duration_display}. {reason}",
+        performed_by_id=added_by.id,
+        performed_by_name=str(added_by),
+    ):
+        errors.append("Запись аудита не сохранена")
     _schedule_blacklist_roster(guild)
+    await report_security(
+        guild,
+        f"Чёрный список: user={user_id} actor={added_by.id} срок={duration_display}",
+    )
     return errors
 
 async def take_blacklist(
@@ -435,9 +627,10 @@ async def take_blacklist(
     reason: str,
     actor: disnake.abc.User | None,
 ) -> list[str]:
-    from database import remove_from_blacklist
+    from database import add_audit_record, remove_from_blacklist
 
     errors: list[str] = []
+    reason = sanitize_user_text(reason)
     member = guild.get_member(user_id)
     if member is None:
         try:
@@ -451,7 +644,10 @@ async def take_blacklist(
         if role and role in member.roles:
             if can_manage_role(bot_member, role):
                 try:
-                    await member.remove_roles(role, reason="Снятие ЧС")
+                    await member.remove_roles(
+                        role,
+                        reason=discord_reason("Снятие ЧС", actor.id if actor is not None else 0, user_id),
+                    )
                 except Exception as exc:
                     errors.append(f"Снять роль ЧС: {exc}")
             else:
@@ -462,7 +658,10 @@ async def take_blacklist(
                 nick = status_nick("Уволен", member.display_name)
             else:
                 nick = plain_name(member.display_name)[:32]
-            await member.edit(nick=nick)
+            await member.edit(
+                nick=nick,
+                reason=discord_reason("Снятие ЧС ник", actor.id if actor is not None else 0, user_id),
+            )
         except Exception as exc:
             errors.append(f"Ник: {exc}")
 
@@ -478,12 +677,25 @@ async def take_blacklist(
     channel = await _blacklist_channel(guild)
     if channel is not None:
         try:
-            await send_notice(channel, text)
+            await send_notice(
+                channel,
+                text,
+                mentions=disnake.AllowedMentions(everyone=False, users=True, roles=False),
+            )
         except Exception as exc:
             logger.error("Не удалось отправить снятие ЧС: %s", exc)
             errors.append(f"Канал ЧС: {exc}")
     elif settings.blacklist_channel_id:
         errors.append("Канал ЧС не найден")
+    if not add_audit_record(
+        action="Снятие ЧС",
+        target_user_id=user_id,
+        target_user_name=member.display_name if member is not None else str(user_id),
+        reason=reason,
+        performed_by_id=actor.id if actor is not None else 0,
+        performed_by_name=str(actor) if actor is not None else "срок истёк",
+    ):
+        errors.append("Запись аудита не сохранена")
     _schedule_blacklist_roster(guild)
     return errors
 
@@ -500,60 +712,52 @@ def _schedule_blacklist_roster(guild: disnake.Guild) -> None:
     asyncio.create_task(_run())
 
 def find_rank_role(guild: disnake.Guild, rank_name: str) -> disnake.Role | None:
-    cleaned_name = rank_name.strip().lower()
-    aliases = {
-        "мл. сержант": "младший сержант",
-        "мл.сержант": "младший сержант",
-        "мл.сержант полиции": "младший сержант",
-        "ст. сержант": "старший сержант",
-        "ст.сержант": "старший сержант",
-        "ст. прапорщик": "старший прапорщик",
-        "ст.прапорщик": "старший прапорщик",
-        "мл. лейтенант": "младший лейтенант",
-        "мл.лейтенант": "младший лейтенант",
-        "ст. лейтенант": "старший лейтенант",
-        "ст.лейтенант": "старший лейтенант",
-    }
-    if cleaned_name in aliases:
-        cleaned_name = aliases[cleaned_name]
-        
-    for name, role_id in settings.ranks_map.items():
-        if name.lower() == cleaned_name:
-            role = guild.get_role(role_id)
-            if role:
-                return role
-    for role in guild.roles:
-        if role.name.lower() == cleaned_name:
-            return role
-    return None
+    official = canonical_rank(rank_name)
+    if not official:
+        return None
+    role_id = settings.ranks_map.get(official)
+    if not role_id:
+        return None
+    return guild.get_role(role_id)
+
+_PERMANENT_DURATIONS = frozenset({"", "навсегда", "перманентно", "вечно", "бессрочно", "-", "нет"})
+_MAX_BLACKLIST_SPAN = datetime.timedelta(days=3650)
+
+def blacklist_deadline(duration_str: str) -> tuple[datetime.datetime | None, str | None]:
+    raw = (duration_str or "").strip().lower()
+    if raw in _PERMANENT_DURATIONS:
+        return None, None
+    match = re.match(r"^(\d+)\s*([а-яёa-z]+)", raw)
+    if not match:
+        return None, "Срок ЧС не распознан. Пример: «15 дней» или «навсегда»."
+    val = int(match.group(1))
+    if val <= 0 or val > 10000:
+        return None, "Срок ЧС вне допустимого диапазона."
+    unit = match.group(2)
+    now = datetime.datetime.now(datetime.timezone.utc)
+    if unit.startswith("мин") or unit.startswith("min") or unit in {"м", "m"}:
+        delta = datetime.timedelta(minutes=val)
+    elif unit.startswith("час") or unit.startswith("hour") or unit in {"ч", "h"}:
+        delta = datetime.timedelta(hours=val)
+    elif unit.startswith(("дн", "день", "дня", "day")) or unit in {"д", "d"}:
+        delta = datetime.timedelta(days=val)
+    elif unit.startswith("нед") or unit.startswith("week") or unit in {"н", "w"}:
+        delta = datetime.timedelta(weeks=val)
+    elif unit.startswith("мес") or unit.startswith("month"):
+        delta = datetime.timedelta(days=val * 30)
+    elif unit.startswith(("год", "лет", "year")) or unit in {"г", "y"}:
+        delta = datetime.timedelta(days=val * 365)
+    else:
+        return None, "Срок ЧС не распознан. Пример: «15 дней» или «навсегда»."
+    if delta > _MAX_BLACKLIST_SPAN:
+        return None, "Срок ЧС не может быть больше 10 лет."
+    return now + delta, None
 
 def parse_duration(duration_str: str) -> datetime.datetime | None:
-    duration_str = duration_str.strip().lower()
-    if not duration_str or duration_str in ('навсегда', 'перманентно', 'вечно', 'бессрочно', '-', 'нет'):
+    deadline, error = blacklist_deadline(duration_str)
+    if error or deadline is None:
         return None
-    
-    match = re.match(r'^(\d+)\s*([а-яa-z]+)', duration_str)
-    if not match:
-        return None
-        
-    val = int(match.group(1))
-    unit = match.group(2)
-    
-    now = datetime.datetime.now()
-    if unit.startswith('мин') or unit.startswith('min') or unit == 'м' or unit == 'm':
-        return now + datetime.timedelta(minutes=val)
-    elif unit.startswith('час') or unit.startswith('hour') or unit == 'ч' or unit == 'h':
-        return now + datetime.timedelta(hours=val)
-    elif unit.startswith('дн') or unit.startswith('день') or unit.startswith('дня') or unit.startswith('day') or unit == 'д' or unit == 'd':
-        return now + datetime.timedelta(days=val)
-    elif unit.startswith('нед') or unit.startswith('week') or unit == 'н' or unit == 'w':
-        return now + datetime.timedelta(weeks=val)
-    elif unit.startswith('мес') or unit.startswith('month'):
-        return now + datetime.timedelta(days=val * 30)
-    elif unit.startswith('год') or unit.startswith('лет') or unit.startswith('year') or unit == 'г' or unit == 'y':
-        return now + datetime.timedelta(days=val * 365)
-        
-    return None
+    return deadline
 
 def v2_msg(text: str) -> disnake.ui.Container:
     text = text.replace("", "").replace("", "").replace("🔒", "").replace("⏳", "").replace("⚠", "").replace("", "").strip()
@@ -691,46 +895,79 @@ def fit_nickname(prefix: str, base_name: str, max_len: int = 32) -> str:
         return f"{short_prefix} | {base_name[:available]}"
     return full[:max_len]
 
-STANDARD_PREFIXES = {
-    "Инсп.опер.реагирования", "Инсп.ОР",
-    "Инспектор БМТО", "Инсп.БМТО",
-    "Ст.Преподаватель ЦППС", "Ст.Преп.ЦППС",
-    "Преподаватель ЦППС", "Преп.ЦППС",
-    "Стажёр ЦППС", "Стаж.ЦППС",
-    "Старший Инспектор 1СБ", "Ст.Инсп.1СБ",
-    "Инспектор 1СБ", "Инсп.1СБ",
-    "Стажёр 1СБ", "Стаж.1СБ",
-    "Инспектор 1 ОБ", "Инсп.1ОБ",
-    "Стажёр 1 ОБ", "Стаж.1ОБ",
-    "Инспектор 2 ОБ", "Инсп.2ОБ",
-    "Стажёр 2 ОБ", "Стаж.2ОБ",
-    "Инспектор 1БП", "Инсп.1БП",
-    "Инспектор 2БП", "Инсп.2БП",
-    "Инспектор 3БП", "Инсп.3БП",
-    "Стажёр БП", "Инспектор БП",
-    "Стажёр 1БП", "Стаж.1БП",
-    "Стажёр 2БП", "Стаж.2БП",
-    "Стажёр 3БП", "Стаж.3БП",
-    "Курсант 1К", "К.1К",
-    "Курсант 2К", "К.2К",
-    "Уволен",
-    "Гражданин"
-}
+def service_role_ids() -> set[int]:
+    role_ids = set(settings.roles_to_cleanup_ids)
+    role_ids.update(settings.department_role_ids.values())
+    role_ids.update(settings.obsolete_department_role_ids)
+    role_ids.update(settings.ranks_map.values())
+    role_ids.update(settings.position_role_ids.values())
+    for role_id in (
+        settings.divider_position_id,
+        settings.divider_department_id,
+        settings.divider_rank_id,
+        settings.divider_access_id,
+        settings.base_role_id,
+        settings.cadet_role_id,
+        settings.cadet_1_role_id,
+        settings.recertification_role_id,
+    ):
+        if role_id:
+            role_ids.add(role_id)
+    role_ids.discard(0)
+    role_ids.discard(settings.fired_role_id)
+    role_ids.discard(settings.blacklist_role_id)
+    return role_ids
 
-async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Guild, rank: str, bot_member: disnake.Member, override_dept: str = None, nickname_override: str = None) -> tuple[list[str], list[str], list[str]]:
+async def strip_service_roles(
+    target: disnake.Member,
+    guild: disnake.Guild,
+    bot_member: disnake.Member | None,
+    *,
+    remove_fired: bool = False,
+    reason: str = "Снятие ролей фракции",
+) -> tuple[list[str], list[str]]:
+    removed: list[str] = []
+    errors: list[str] = []
+    role_ids = service_role_ids()
+    if remove_fired and settings.fired_role_id:
+        role_ids.add(settings.fired_role_id)
+    names = set(settings.roles_to_cleanup_names)
+    for role in list(target.roles):
+        if role.is_default() or is_protected_role(role):
+            continue
+        if role.id not in role_ids and role.name not in names:
+            continue
+        if not can_manage_role(bot_member, role):
+            errors.append(f"Роль '{role.name}' выше бота")
+            continue
+        try:
+            await target.remove_roles(role, reason=reason[:512])
+            removed.append(clean_role_name(role.name))
+        except Exception as exc:
+            errors.append(f"{role.name}: {exc}")
+    return removed, errors
+
+async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Guild, rank: str, bot_member: disnake.Member, override_dept: str = None, nickname_override: str = None, reason: str = "Кадровое действие") -> tuple[list[str], list[str], list[str]]:
     issued = []
     removed = []
     errors = []
+    official_rank = canonical_rank(rank)
+    if not official_rank:
+        return [], [], ["Звание не из списка. Роли не изменены."]
+    rank = official_rank
 
     def _add_safe(role):
         if role and role not in target.roles:
-            if can_manage_role(bot_member, role):
+            if role_can_be_granted(bot_member, role):
                 return True
-            errors.append(f"Роль '{role.name}' выше бота")
+            if is_protected_role(role):
+                errors.append(f"Роль '{role.name}' защищена")
+            else:
+                errors.append(f"Роль '{role.name}' выше бота")
         return False
         
     def _rem_safe(role):
-        if role and role in target.roles:
+        if role and role in target.roles and not is_protected_role(role):
             if can_manage_role(bot_member, role):
                 return True
             errors.append(f"Роль '{role.name}' выше бота")
@@ -739,7 +976,7 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
     base = guild.get_role(settings.base_role_id)
     if _add_safe(base):
         try:
-            await target.add_roles(base)
+            await target.add_roles(base, reason=reason[:512])
             issued.append(clean_role_name(base.name))
         except Exception as e: errors.append(str(e))
 
@@ -753,7 +990,7 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
             d_role = guild.get_role(d_id)
             if _add_safe(d_role):
                 try:
-                    await target.add_roles(d_role)
+                    await target.add_roles(d_role, reason=reason[:512])
                     issued.append(clean_role_name(d_role.name))
                 except Exception as e: errors.append(str(e))
 
@@ -765,13 +1002,13 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
             old_r = guild.get_role(r_id)
             if _rem_safe(old_r):
                 try:
-                    await target.remove_roles(old_r)
+                    await target.remove_roles(old_r, reason=reason[:512])
                     removed.append(clean_role_name(old_r.name))
                 except Exception as e: pass
 
     if _add_safe(rank_role):
         try:
-            await target.add_roles(rank_role)
+            await target.add_roles(rank_role, reason=reason[:512])
             issued.append(clean_role_name(rank_role.name))
         except Exception as e: errors.append(str(e))
         
@@ -779,13 +1016,13 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
     if rank_lower in ("рядовой", "мл. сержант", "младший сержант", "мл.сержант"):
         if _add_safe(cadet):
             try:
-                await target.add_roles(cadet)
+                await target.add_roles(cadet, reason=reason[:512])
                 issued.append(clean_role_name(cadet.name))
             except Exception as e: errors.append(str(e))
     else:
         if _rem_safe(cadet):
             try:
-                await target.remove_roles(cadet)
+                await target.remove_roles(cadet, reason=reason[:512])
                 removed.append(clean_role_name(cadet.name))
             except Exception as e: pass
 
@@ -818,13 +1055,13 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
             old_d = guild.get_role(old_role_id)
             if _rem_safe(old_d):
                 try:
-                    await target.remove_roles(old_d)
+                    await target.remove_roles(old_d, reason=reason[:512])
                     removed.append(clean_role_name(old_d.name))
                 except Exception: pass
         new_d = guild.get_role(new_role_id) if new_role_id else None
         if _add_safe(new_d):
             try:
-                await target.add_roles(new_d)
+                await target.add_roles(new_d, reason=reason[:512])
                 issued.append(clean_role_name(new_d.name))
             except Exception: pass
             
@@ -840,37 +1077,28 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
         if pos_id == new_pos_role_id:
             if _add_safe(pos_r):
                 try:
-                    await target.add_roles(pos_r)
+                    await target.add_roles(pos_r, reason=reason[:512])
                     issued.append(clean_role_name(pos_r.name))
                 except Exception: pass
         else:
             if _rem_safe(pos_r):
                 try:
-                    await target.remove_roles(pos_r)
+                    await target.remove_roles(pos_r, reason=reason[:512])
                     removed.append(clean_role_name(pos_r.name))
                 except Exception: pass
 
     fired = guild.get_role(settings.fired_role_id)
     if _rem_safe(fired):
         try:
-            await target.remove_roles(fired)
+            await target.remove_roles(fired, reason=reason[:512])
             removed.append(clean_role_name(fired.name))
         except Exception: pass
         
     prefix = new_nick.split(" | ", 1)[0] if " | " in new_nick else new_nick
     final_nick = fit_nickname(prefix, base_name) if " | " in new_nick else new_nick[:32]
-    
-    should_change_nick = True
-    current_nick = target.display_name
-    if " | " in current_nick:
-        current_prefix = current_nick.split(" | ", 1)[0].strip()
-        if current_prefix not in STANDARD_PREFIXES:
-            should_change_nick = False
-
-    if should_change_nick:
-        try:
-            await target.edit(nick=final_nick)
-        except Exception as e:
-            errors.append(f"Ник: {e}")
+    try:
+        await target.edit(nick=final_nick, reason=reason[:512])
+    except Exception as e:
+        errors.append(f"Ник: {e}")
 
     return issued, removed, errors

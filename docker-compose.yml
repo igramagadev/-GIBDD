@@ -5,5 +5,19 @@ services:
     restart: unless-stopped
     env_file:
       - .env
+    environment:
+      HOME: /tmp
+      DATABASE_PATH: /app/data/bot_database.db
+      LOG_DIR: /app/data/logs
+    user: "1000:1000"
     volumes:
-      - ./bot_database.db:/app/bot_database.db
+      - ./data:/app/data
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    mem_limit: 512m
+    pids_limit: 256
+    read_only: true
+    tmpfs:
+      - /tmp:size=64m

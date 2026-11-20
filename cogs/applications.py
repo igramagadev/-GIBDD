@@ -6,13 +6,16 @@ from disnake.ext import commands
 from config.settings import settings
 from database import (
     add_application,
+    claim_application,
     update_application_status,
     get_application_by_message_id,
     add_audit_record,
     get_user,
     add_or_update_user,
-    set_user_status,
-    is_blacklisted,
+    command_refusal,
+    link_user_parent,
+    release_user,
+    reopen_stuck_claims,
 )
 from utils.helpers import (
     clean_role_name,
@@ -21,16 +24,24 @@ from utils.helpers import (
     can_manage_resignations,
     send_dm,
     find_rank_role,
+    canonical_rank,
+    rank_grant_refusal,
     v2_msg,
     get_cached_val,
     set_cached_val,
     get_staff_title,
     validate_docs_url,
-    is_protected_role,
-    is_ss,
     get_rank_index,
-    get_member_rank_index,
     employee_refusal,
+    is_senior,
+    strip_service_roles,
+    sanitize_user_text,
+    discord_reason,
+    channel_matches,
+    official_method,
+    punitive_refusal,
+    blacklist_block_message,
+    intake_limit_message,
 )
 from utils.interaction_guard import interaction_guard
 from utils.panel_init import send_v2_panel
@@ -99,14 +110,22 @@ def build_application_container(
         ),
         disnake.ui.Separator()
     ]
+    nickname = sanitize_user_text(nickname)
+    static_id = sanitize_user_text(static_id)
+    method = sanitize_user_text(method)
+    rank = sanitize_user_text(rank)
+    status_text = sanitize_user_text(status_text)
     fields_text = (
-        f"**Никнейм (игровой ник):**\n```\n{nickname}\n```\n"
-        f"**Static ID:**\n```\n{static_id}\n```\n"
-        f"**Способ подачи:**\n```\n{method}\n```\n"
-        f"**Звание:**\n```\n{rank}\n```"
+        f"**Никнейм (игровой ник):**\n{nickname}\n"
+        f"**Static ID:**\n{static_id}\n"
+        f"**Способ подачи:**\n{method}\n"
+        f"**Звание:**\n{rank}"
     )
     if docs:
-        fields_text += f"\n\n**Ссылка на документы:**\n{docs}"
+        if validate_docs_url(docs):
+            fields_text += f"\n\n**Ссылка на документы:**\n{sanitize_user_text(docs)}"
+        else:
+            fields_text += "\n\n**Ссылка на документы:**\nссылка отклонена"
     components.append(disnake.ui.TextDisplay(fields_text))
     components.append(disnake.ui.Separator())
     components.append(disnake.ui.TextDisplay(f"**Статус:** {status_text}"))
@@ -135,6 +154,11 @@ def build_resignation_container(
         f"**ID:** `{user.id}`\n"
         f"**Присоединился:** {joined_str}"
     )
+    nickname = sanitize_user_text(nickname)
+    static_id = sanitize_user_text(static_id)
+    rank = sanitize_user_text(rank)
+    reason = sanitize_user_text(reason)
+    status_text = sanitize_user_text(status_text)
     title = f"Заявление на увольнение #{app_id}" if app_id else "Заявление на увольнение"
     ss_ping = f"<@&{settings.ss_role_id}>" if settings.ss_role_id else ""
     date_str = datetime.now().strftime("%d.%m.%Y")
@@ -182,7 +206,20 @@ class RejectionReasonModal(disnake.ui.Modal):
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         member = interaction.user
-        app_id, user_id, user_name, nickname, static_id, rank, method, status, *_ = self.app_data
+        if not channel_matches(interaction, settings.application_review_channel_id):
+            await interaction.followup.send(
+                components=[v2_msg("Отклонение доступно только в канале рассмотрения заявок.")],
+                ephemeral=True,
+            )
+            return
+        if not can_manage_applications(member, guild):
+            await interaction.followup.send(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+            return
+        claimed = claim_application(self.interaction_message.id)
+        if not claimed:
+            await interaction.followup.send(components=[v2_msg("Заявка уже обработана.")], ephemeral=True)
+            return
+        app_id, user_id, user_name, nickname, static_id, rank, method, status, *_ = claimed
         reason_val = interaction.text_values["reason"].strip()
         update_application_status(app_id, "rejected", member.id, str(member))
         target = guild.get_member(user_id)
@@ -229,114 +266,6 @@ class RejectionReasonModal(disnake.ui.Modal):
             components=[v2_msg(f"Заявка отклонена. Причина: {reason_val}\n{dm_status}")],
             ephemeral=True,
         )
-class ApplicationRoleSelectView(disnake.ui.View):
-    def __init__(self, app_id: int, target_id: int, performer_id: int, interaction_message: disnake.Message, app_data: tuple):
-        super().__init__(timeout=300)
-        self.app_id = app_id
-        self.target_id = target_id
-        self.performer_id = performer_id
-        self.interaction_message = interaction_message
-        self.app_data = app_data
-    @disnake.ui.role_select(placeholder="Выберите роли для выдачи...", min_values=1, max_values=10, custom_id="app_manual_role_select")
-    async def select_roles(self, select: disnake.ui.RoleSelect, interaction: disnake.MessageInteraction):
-        if interaction.user.id != self.performer_id:
-            await interaction.response.send_message(components=[v2_msg("Только модератор, одобряющий заявку, может выбрать роли.")], ephemeral=True)
-            return
-        await interaction.response.defer(ephemeral=True)
-        guild = interaction.guild
-        member = interaction.user
-        target = guild.get_member(self.target_id)
-        if not target:
-            await interaction.followup.send(components=[v2_msg("Пользователь покинул сервер.")], ephemeral=True)
-            return
-        app_id, user_id, user_name, nickname, static_id, rank, method, status, *_ = self.app_data
-        bot_member = guild.get_member(interaction.client.user.id)
-        errors = []
-        issued_roles = []
-        for role in select.values:
-            if is_protected_role(role):
-                errors.append(f"Роль '{role.name}' защищена и не может быть назначена")
-                logger.warning(
-                    "БЕЗОПАСНОСТЬ | Попытка назначить защищённую роль '%s' (ID: %s) пользователю %s | Исполнитель: %s (ID: %s)",
-                    role.name, role.id, target, member, member.id
-                )
-                continue
-            if role not in target.roles:
-                if can_manage_role(bot_member, role):
-                    try:
-                        await target.add_roles(role)
-                        issued_roles.append(clean_role_name(role.name))
-                    except Exception as exc:
-                        errors.append(f"{role.name}: {exc}")
-                else:
-                    errors.append(f"Роль '{role.name}' выше бота")
-        update_application_status(self.app_id, "issued", member.id, str(member))
-        add_or_update_user(target.id, nickname, static_id, rank, "active")
-        add_audit_record(
-            action="Принять",
-            target_user_id=target.id,
-            target_user_name=str(target),
-            target_static_id=static_id,
-            target_rank=rank,
-            target_position="",
-            method=method,
-            reason=f"Одобрение заявки на роль (#{app_id}) (Ручная выдача)",
-            performed_by_id=member.id,
-            performed_by_name=str(member),
-            issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
-            removed_roles="Нет",
-        )
-        try:
-            from cogs.audit import post_audit_container, build_audit_container
-            await post_audit_container(
-                guild,
-                build_audit_container(
-                    "принимает", member, target, static_id,
-                    new_rank=rank, reason=f"Одобрение заявки на роль (#{app_id}) (Ручная выдача)",
-                    issued_roles=", ".join(issued_roles) if issued_roles else None,
-                )
-            )
-        except ImportError:
-            pass
-        staff_title = get_staff_title(member, guild)
-        status_text = f"Одобрено {staff_title}"
-        if issued_roles:
-            status_text += f"\nВыданные роли: {', '.join(issued_roles)}"
-        if errors:
-            status_text += f"\nОшибки: {', '.join(errors)}"
-        docs_url = _application_docs(self.app_data)
-        new_container = build_application_container(
-            app_id=self.app_id,
-            user=target,
-            nickname=nickname,
-            static_id=static_id,
-            method=method,
-            rank=rank,
-            status_text=status_text,
-            docs=docs_url
-        )
-        await self.interaction_message.edit(components=[new_container])
-        logger.info(
-            "ЗАЯВКА ОДОБРЕНА + РОЛИ ВРУЧНУЮ | Номер: #%s | Пользователь: %s (%s) | Ник: %s | Звание: %s | Одобрил: %s (ID: %s) | Выданные роли: %s",
-            self.app_id, user_name, user_id, nickname, rank, member, member.id, ", ".join(issued_roles) if issued_roles else "Нет"
-        )
-        desc_dm = (
-            f"### Уведомление по заявке #{self.app_id}\n\n"
-            f"Ваша заявка на роль была **одобрена** {staff_title}.\n"
-            f"> **Звание:** {rank}\n"
-            f"> **Выданные роли:** {', '.join(issued_roles) if issued_roles else 'Нет'}"
-        )
-        dm_container = disnake.ui.Container(
-            disnake.ui.TextDisplay(desc_dm),
-            accent_colour=disnake.Colour(0x2C2F33)
-        )
-        dm_sent = await send_dm(target, components=[dm_container])
-        dm_status = "ЛС отправлены" if dm_sent else "ЛС закрыты"
-        response_msg = f"Заявка одобрена! Выбранные роли выданы {target.mention}.\n{dm_status}"
-        if errors:
-            response_msg += f"\nОшибки: {', '.join(errors)}"
-        await interaction.followup.send(components=[v2_msg(response_msg)], ephemeral=True)
-        self.stop()
 class ApplicationActionView(disnake.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
@@ -352,42 +281,51 @@ class ApplicationActionView(disnake.ui.View):
                 return
             guild = interaction.guild
             member = interaction.user
+            if not channel_matches(interaction, settings.application_review_channel_id):
+                await interaction.followup.send(
+                    components=[v2_msg("Одобрение доступно только в канале рассмотрения заявок.")],
+                    ephemeral=True,
+                )
+                return
             if not can_manage_applications(member):
                 await interaction.followup.send(
-                    components=[v2_msg("Недостаточно прав. ")],
+                    components=[v2_msg("Недостаточно прав. Заявки рассматривает старший состав.")],
                     ephemeral=True
                 )
                 return
-            app = get_application_by_message_id(interaction.message.id)
+            app = claim_application(interaction.message.id)
             if not app:
-                await interaction.followup.send(components=[v2_msg("Заявка не найдена в базе данных.")], ephemeral=True)
+                current = get_application_by_message_id(interaction.message.id)
+                if not current:
+                    await interaction.followup.send(components=[v2_msg("Заявка не найдена в базе данных.")], ephemeral=True)
+                else:
+                    await interaction.followup.send(components=[v2_msg(f"Заявка уже обработана (статус: {current[7]}).")], ephemeral=True)
                 return
             app_id, user_id, user_name, nickname, static_id, rank, method, status, *_ = app
-            if status != "pending":
-                await interaction.followup.send(components=[v2_msg(f"Заявка уже обработана (статус: {status}).")], ephemeral=True)
-                return
+
+            def release() -> None:
+                update_application_status(app_id, "pending", 0, "")
+
             if member.id == user_id:
+                release()
                 await interaction.followup.send(components=[v2_msg("Нельзя одобрять свою собственную заявку.")], ephemeral=True)
                 return
-            if not is_ss(member):
-                approver_rank_idx = get_member_rank_index(member, guild)
-                app_rank_idx = get_rank_index(rank)
-                if app_rank_idx != -1 and approver_rank_idx != -1 and app_rank_idx >= approver_rank_idx:
-                    await interaction.followup.send(
-                        components=[v2_msg(
-                            f"Нельзя одобрять заявку на звание '{rank}' — оно не ниже вашего."
-                        )],
-                        ephemeral=True,
-                    )
-                    return
+            refusal = rank_grant_refusal(member, rank, guild)
+            if refusal:
+                release()
+                await interaction.followup.send(components=[v2_msg(refusal)], ephemeral=True)
+                return
+            rank = canonical_rank(rank)
+            is_transfer = method.strip().casefold() in {"перевод", "восстановление"}
+            recert_transfer = is_transfer and rank.casefold() not in {"рядовой", "младший сержант"}
             user_db = get_user(user_id)
-            if is_blacklisted(user_id):
-                await interaction.followup.send(
-                    components=[v2_msg("Пользователь в Чёрном Списке! Обработка заблокирована.")],
-                    ephemeral=True
-                )
+            blocked = blacklist_block_message(user_id)
+            if blocked:
+                release()
+                await interaction.followup.send(components=[v2_msg(blocked)], ephemeral=True)
                 return
             if user_db and user_db["status"] == "active":
+                release()
                 await interaction.followup.send(
                     components=[v2_msg("Данный сотрудник уже трудоустроен!")],
                     ephemeral=True
@@ -395,8 +333,21 @@ class ApplicationActionView(disnake.ui.View):
                 return
             target = guild.get_member(user_id)
             if not target:
+                release()
                 await interaction.followup.send(
                     components=[v2_msg(f"Пользователь с ID {user_id} покинул сервер.")],
+                    ephemeral=True,
+                )
+                return
+            tree_block = command_refusal(member.id, target.id, actor_is_ss=is_senior(member))
+            if tree_block:
+                release()
+                await interaction.followup.send(components=[v2_msg(tree_block)], ephemeral=True)
+                return
+            if not link_user_parent(target.id, member.id):
+                release()
+                await interaction.followup.send(
+                    components=[v2_msg("Не удалось записать подчинение. Заявка не одобрена.")],
                     ephemeral=True,
                 )
                 return
@@ -407,66 +358,39 @@ class ApplicationActionView(disnake.ui.View):
             removed_roles_list = []
             from utils.helpers import sync_user_roles_and_nickname
 
-            is_transfer = method.strip().lower() in ("перевод", "восстановление")
-
-            if is_transfer and rank.strip().lower() not in ("рядовой", "младший сержант"):
-                cleanup_ids: set[int] = set(settings.roles_to_cleanup_ids)
-                cleanup_names: set[str] = set(settings.roles_to_cleanup_names)
-                extra_cleanup = {
-                    settings.divider_position_id, settings.divider_department_id,
-                    settings.divider_rank_id, settings.divider_access_id,
-                }
-                extra_cleanup.update(settings.department_role_ids.values())
-                extra_cleanup.update(settings.obsolete_department_role_ids)
-                extra_cleanup.update(settings.ranks_map.values())
-                extra_cleanup.update(settings.position_role_ids.values())
-                extra_cleanup.discard(0)
-
-                for role in list(target.roles):
-                    if role.name == "@everyone":
-                        continue
-                    should_remove = (
-                        role.id in cleanup_ids
-                        or role.name in cleanup_names
-                        or role.id in extra_cleanup
-                        or role.id in (settings.base_role_id, settings.cadet_role_id, settings.fired_role_id)
-                    )
-                    if should_remove and can_manage_role(bot_member, role):
-                        try:
-                            await target.remove_roles(role)
-                            removed_roles_list.append(clean_role_name(role.name))
-                        except Exception as e:
-                            errors.append(f"Снять {role.name}: {e}")
+            role_reason = discord_reason("Заявка", member.id, target.id)
+            if recert_transfer:
+                stripped, strip_errors = await strip_service_roles(
+                    target, guild, bot_member, remove_fired=True, reason=role_reason
+                )
+                removed_roles_list.extend(stripped)
+                errors.extend(strip_errors)
 
                 roles_to_add = []
 
+                from utils.helpers import role_can_be_granted
                 base_role = guild.get_role(settings.base_role_id)
-                if base_role and base_role not in target.roles and can_manage_role(bot_member, base_role):
+                if role_can_be_granted(bot_member, base_role) and base_role not in target.roles:
                     roles_to_add.append(base_role)
 
-                pvt_role = None
-                if settings.ranks_map.get("Рядовой"):
-                    pvt_role = guild.get_role(settings.ranks_map["Рядовой"])
-                if not pvt_role:
-                    pvt_role = disnake.utils.find(lambda r: r.name.lower() == "рядовой", guild.roles)
-                if pvt_role and pvt_role not in target.roles and can_manage_role(bot_member, pvt_role):
+                pvt_role = find_rank_role(guild, "Рядовой")
+                if role_can_be_granted(bot_member, pvt_role) and pvt_role not in target.roles:
                     roles_to_add.append(pvt_role)
 
                 course1_role = None
-                if settings.position_role_ids.get("1-й курс"):
-                    course1_role = guild.get_role(settings.position_role_ids["1-й курс"])
-                if not course1_role:
-                    course1_role = disnake.utils.find(lambda r: r.name.lower() == "1-й курс", guild.roles)
-                if course1_role and course1_role not in target.roles and can_manage_role(bot_member, course1_role):
+                course_id = settings.position_role_ids.get("1-й курс")
+                if course_id:
+                    course1_role = guild.get_role(course_id)
+                if role_can_be_granted(bot_member, course1_role) and course1_role not in target.roles:
                     roles_to_add.append(course1_role)
 
                 recert_role = guild.get_role(settings.recertification_role_id)
-                if recert_role and recert_role not in target.roles and can_manage_role(bot_member, recert_role):
+                if role_can_be_granted(bot_member, recert_role) and recert_role not in target.roles:
                     roles_to_add.append(recert_role)
 
                 if roles_to_add:
                     try:
-                        await target.add_roles(*roles_to_add)
+                        await target.add_roles(*roles_to_add, reason=role_reason)
                         issued_roles.extend([clean_role_name(r.name) for r in roles_to_add])
                     except Exception as e:
                         errors.append(f"Выдать роли: {e}")
@@ -476,40 +400,39 @@ class ApplicationActionView(disnake.ui.View):
                     available = 32 - len("Переаттестация | ")
                     raw_nick = f"Переаттестация | {nickname[:available]}"
                 try:
-                    await target.edit(nick=raw_nick)
+                    await target.edit(nick=raw_nick, reason=role_reason)
                 except Exception as e:
                     errors.append(f"Ник: {e}")
 
                 add_or_update_user(target.id, nickname, static_id, "Переаттестация", "active")
+                if not link_user_parent(target.id, member.id):
+                    errors.append("Не удалось записать подчинение")
                 action_text = "Принять (на Переаттестацию)"
                 log_rank = "Переаттестация"
             else:
                 rank_role = find_rank_role(guild, rank)
                 if not rank_role:
-                    view = ApplicationRoleSelectView(
-                        app_id=app_id, target_id=target.id, performer_id=member.id,
-                        interaction_message=interaction.message, app_data=app
+                    release()
+                    await interaction.followup.send(
+                        components=[v2_msg(f"Роль звания «{rank}» не найдена. Заявка не одобрена.")],
+                        ephemeral=True,
                     )
-                    action_row = disnake.ui.ActionRow(*view.children)
-                    container = disnake.ui.Container(
-                        disnake.ui.TextDisplay(f"Роль звания '{rank}' не найдена.\nПожалуйста, выберите роли для выдачи вручную:"),
-                        action_row, accent_colour=disnake.Colour(0x2C2F33)
-                    )
-                    msg = await interaction.followup.send(components=[container], ephemeral=True, wait=True)
-                    interaction.bot._connection.store_view(view, msg.id)
                     return
-                
-                new_issued, new_removed, new_errors = await sync_user_roles_and_nickname(target, guild, rank, bot_member, nickname_override=nickname)
+                new_issued, new_removed, new_errors = await sync_user_roles_and_nickname(
+                    target, guild, rank, bot_member, nickname_override=nickname, reason=role_reason
+                )
                 issued_roles.extend(new_issued)
                 removed_roles_list.extend(new_removed)
                 errors.extend(new_errors)
                 add_or_update_user(target.id, nickname, static_id, rank, "active")
+                if not link_user_parent(target.id, member.id):
+                    errors.append("Не удалось записать подчинение")
                 action_text = "Принять"
                 log_rank = rank
 
             update_application_status(app_id, "issued", member.id, str(member))
             
-            add_audit_record(
+            if not add_audit_record(
                 action=action_text,
                 target_user_id=target.id,
                 target_user_name=str(target),
@@ -522,7 +445,8 @@ class ApplicationActionView(disnake.ui.View):
                 performed_by_name=str(member),
                 issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
                 removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет",
-            )
+            ):
+                errors.append("Запись аудита не сохранена")
             try:
                 from cogs.audit import post_audit_container, build_audit_container
                 await post_audit_container(
@@ -586,9 +510,15 @@ class ApplicationActionView(disnake.ui.View):
                 )
                 return
             member = interaction.user
+            if not channel_matches(interaction, settings.application_review_channel_id):
+                await interaction.response.send_message(
+                    components=[v2_msg("Отклонение доступно только в канале рассмотрения заявок.")],
+                    ephemeral=True,
+                )
+                return
             if not can_manage_applications(member):
                 await interaction.response.send_message(
-                    components=[v2_msg("Недостаточно прав. ")],
+                    components=[v2_msg("Недостаточно прав. Заявки рассматривает старший состав.")],
                     ephemeral=True
                 )
                 return
@@ -649,10 +579,20 @@ class ApplicationModal(disnake.ui.Modal):
     async def callback(self, interaction: disnake.ModalInteraction):
         guild = interaction.guild
         user = interaction.user
-        method_str = interaction.text_values["method"].strip()
-        rank_str = interaction.text_values["desired_rank"].strip()
-        nickname_str = interaction.text_values["nickname"].strip()
-        static_id_str = interaction.text_values["static_id"].strip()
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(components=[v2_msg("Форма открыта другим пользователем.")], ephemeral=True)
+            return
+        method_str = official_method(interaction.text_values["method"])
+        rank_str = sanitize_user_text(interaction.text_values["desired_rank"])
+        nickname_str = sanitize_user_text(interaction.text_values["nickname"])
+        static_id_str = sanitize_user_text(interaction.text_values["static_id"])
+        if not method_str:
+            names = ", ".join(settings.application_methods) or "список способов пуст"
+            await interaction.response.send_message(
+                components=[v2_msg(f"Способ подачи не из списка. Доступно: {names}")],
+                ephemeral=True,
+            )
+            return
         set_cached_val(self.user_id, "ApplicationModal", "nickname", nickname_str)
         set_cached_val(self.user_id, "ApplicationModal", "static_id", static_id_str)
         set_cached_val(self.user_id, "ApplicationModal", "desired_rank", rank_str)
@@ -698,6 +638,9 @@ class ApplicationDocsView(disnake.ui.View):
         custom_id="app:attach_docs",
     )
     async def docs_button(self, button: disnake.ui.Button, interaction: disnake.MessageInteraction):
+        if interaction.user.id != self.user_id:
+            await interaction.response.send_message(components=[v2_msg("Форма открыта другим пользователем.")], ephemeral=True)
+            return
         await interaction.response.send_modal(
             ApplicationDocsModal(
                 user_id=self.user_id,
@@ -727,7 +670,16 @@ class ApplicationDocsModal(disnake.ui.Modal):
         super().__init__(title="Доказательства (звание выше Рядового)", components=components)
     async def callback(self, interaction: disnake.ModalInteraction):
         await interaction.response.defer(ephemeral=True)
+        if interaction.user.id != self.user_id:
+            await interaction.followup.send(components=[v2_msg("Форма открыта другим пользователем.")], ephemeral=True)
+            return
         docs_str = interaction.text_values["docs"].strip()
+        if not validate_docs_url(docs_str):
+            await interaction.followup.send(
+                components=[v2_msg("Нужна обычная ссылка http или https на документы.")],
+                ephemeral=True,
+            )
+            return
         set_cached_val(self.user_id, "ApplicationModal", "docs", docs_str)
         await _submit_application(
             interaction, interaction.user, interaction.guild,
@@ -777,16 +729,26 @@ class OtherOrgModal(disnake.ui.Modal):
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         user = interaction.user
-        nickname_str = interaction.text_values["nickname"].strip()
-        static_id_str = interaction.text_values["static_id"].strip()
-        org_name_str = interaction.text_values["org_name"].strip()
-        org_rank_str = interaction.text_values["org_rank"].strip()
+        if interaction.user.id != self.user_id:
+            await interaction.followup.send(components=[v2_msg("Форма открыта другим пользователем.")], ephemeral=True)
+            return
+        nickname_str = sanitize_user_text(interaction.text_values["nickname"])
+        static_id_str = sanitize_user_text(interaction.text_values["static_id"])
+        org_name_str = sanitize_user_text(interaction.text_values["org_name"])
+        org_rank_str = sanitize_user_text(interaction.text_values["org_rank"])
         docs_str = interaction.text_values["docs"].strip()
+        if not validate_docs_url(docs_str):
+            await interaction.followup.send(
+                components=[v2_msg("Нужна обычная ссылка http или https на документы.")],
+                ephemeral=True,
+            )
+            return
         method_str = f"Запрос ролей: {org_name_str}"
         rank_str = org_rank_str
         await _submit_application(
             interaction, user, guild,
-            nickname_str, static_id_str, method_str, rank_str, docs=docs_str
+            nickname_str, static_id_str, method_str, rank_str, docs=docs_str,
+            method_locked=True,
         )
 async def _submit_application(
     interaction: disnake.ModalInteraction,
@@ -797,7 +759,36 @@ async def _submit_application(
     method_str: str,
     rank_str: str,
     docs: str = "",
+    method_locked: bool = False,
 ):
+    nickname_str = sanitize_user_text(nickname_str)
+    static_id_str = sanitize_user_text(static_id_str)
+    rank_str = sanitize_user_text(rank_str)
+    if method_locked:
+        method_str = sanitize_user_text(method_str)[:100]
+    else:
+        method_str = official_method(method_str) or ""
+        if not method_str:
+            names = ", ".join(settings.application_methods) or "список способов пуст"
+            await interaction.followup.send(
+                components=[v2_msg(f"Способ подачи не из списка. Доступно: {names}")],
+                ephemeral=True,
+            )
+            return
+    if docs and not validate_docs_url(docs):
+        await interaction.followup.send(
+            components=[v2_msg("Нужна обычная ссылка http или https на документы.")],
+            ephemeral=True,
+        )
+        return
+    blocked = blacklist_block_message(user.id)
+    if blocked:
+        await interaction.followup.send(components=[v2_msg(blocked)], ephemeral=True)
+        return
+    limited = intake_limit_message("application", user.id)
+    if limited:
+        await interaction.followup.send(components=[v2_msg(limited)], ephemeral=True)
+        return
     if guild is None:
         await interaction.followup.send(
             components=[v2_msg("Заявку можно отправить только на сервере.")],
@@ -835,11 +826,14 @@ async def _submit_application(
         action_row=action_row
     )
     try:
-        app_message = await review_channel.send(components=[container])
+        app_message = await review_channel.send(
+            components=[container],
+            allowed_mentions=disnake.AllowedMentions.none(),
+        )
     except Exception as exc:
         logger.exception("Не удалось отправить заявку на зачисление: %s", exc)
         await interaction.followup.send(
-            components=[v2_msg(f"Заявка не отправилась: {exc}")],
+            components=[v2_msg("Заявка не отправилась. Сообщите администратору.")],
             ephemeral=True,
         )
         return
@@ -921,10 +915,20 @@ class ResignationModal(disnake.ui.Modal):
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         user = interaction.user
-        nickname_str = interaction.text_values["nickname"].strip()
-        static_id_str = interaction.text_values["static_id"].strip()
-        rank_str = interaction.text_values["current_rank"].strip()
-        reason_str = interaction.text_values["reason"].strip()
+        if guild is None:
+            await interaction.followup.send(
+                components=[v2_msg("Заявление можно отправить только на сервере.")],
+                ephemeral=True,
+            )
+            return
+        nickname_str = sanitize_user_text(interaction.text_values["nickname"])
+        static_id_str = sanitize_user_text(interaction.text_values["static_id"])
+        rank_str = sanitize_user_text(interaction.text_values["current_rank"])
+        reason_str = sanitize_user_text(interaction.text_values["reason"])
+        limited = intake_limit_message("resignation", user.id)
+        if limited:
+            await interaction.followup.send(components=[v2_msg(limited)], ephemeral=True)
+            return
         set_cached_val(self.user_id, "ResignationModal", "reason", reason_str)
         set_cached_val(self.user_id, "ResignationModal", "nickname", nickname_str)
         set_cached_val(self.user_id, "ResignationModal", "static_id", static_id_str)
@@ -954,11 +958,14 @@ class ResignationModal(disnake.ui.Modal):
             action_row=action_row
         )
         try:
-            app_message = await review_channel.send(components=[container])
+            app_message = await review_channel.send(
+                components=[container],
+                allowed_mentions=disnake.AllowedMentions.none(),
+            )
         except Exception as exc:
             logger.exception("Не удалось отправить заявление на увольнение: %s", exc)
             await interaction.followup.send(
-                components=[v2_msg(f"Заявление не отправилось: {exc}")],
+                components=[v2_msg("Заявление не отправилось. Сообщите администратору.")],
                 ephemeral=True,
             )
             return
@@ -1000,6 +1007,12 @@ class ResignationActionView(disnake.ui.View):
     @disnake.ui.button(label="Одобрить", style=disnake.ButtonStyle.success, custom_id="approve_resignation")
     async def approve_resignation(self, button: disnake.ui.Button, interaction: disnake.MessageInteraction):
         member = interaction.user
+        if not channel_matches(interaction, settings.resignation_review_channel_id):
+            await interaction.response.send_message(
+                components=[v2_msg("Заявление рассматривается только в своём канале.")],
+                ephemeral=True,
+            )
+            return
         if not can_manage_resignations(member):
             await interaction.response.send_message(
                 components=[v2_msg("Недостаточно прав. ")],
@@ -1037,6 +1050,12 @@ class ResignationActionView(disnake.ui.View):
     @disnake.ui.button(label="Отклонить", style=disnake.ButtonStyle.danger, custom_id="reject_resignation")
     async def reject_resignation(self, button: disnake.ui.Button, interaction: disnake.MessageInteraction):
         member = interaction.user
+        if not channel_matches(interaction, settings.resignation_review_channel_id):
+            await interaction.response.send_message(
+                components=[v2_msg("Заявление рассматривается только в своём канале.")],
+                ephemeral=True,
+            )
+            return
         if not can_manage_resignations(member):
             await interaction.response.send_message(
                 components=[v2_msg("Недостаточно прав. ")],
@@ -1112,43 +1131,36 @@ class ResignationApproveModal(disnake.ui.Modal):
             if not target:
                 await interaction.followup.send(components=[v2_msg("Сотрудник покинул сервер.")], ephemeral=True)
                 return
+            tree_block = command_refusal(member.id, target.id, actor_is_ss=is_senior(member))
+            if tree_block:
+                await interaction.followup.send(components=[v2_msg(tree_block)], ephemeral=True)
+                return
             
+            if not channel_matches(interaction, settings.resignation_review_channel_id):
+                await interaction.followup.send(
+                    components=[v2_msg("Заявление рассматривается только в своём канале.")],
+                    ephemeral=True,
+                )
+                return
+            if not can_manage_resignations(member):
+                await interaction.followup.send(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+                return
+            stored_user = get_user(target.id)
+            penalty = punitive_refusal(
+                member, guild, target, target.id, (stored_user or {}).get("rank")
+            )
+            if penalty:
+                await interaction.followup.send(components=[v2_msg(penalty)], ephemeral=True)
+                return
+            role_reason = discord_reason("Увольнение", member.id, target.id)
             bot_member = guild.get_member(interaction.client.user.id)
             errors = []
-            removed_roles_list = []
-            cleanup_ids = settings.roles_to_cleanup_ids
-            cleanup_names = settings.roles_to_cleanup_names
-            extra_cleanup_ids = set()
-            if settings.divider_position_id: extra_cleanup_ids.add(settings.divider_position_id)
-            if settings.divider_department_id: extra_cleanup_ids.add(settings.divider_department_id)
-            if settings.divider_rank_id: extra_cleanup_ids.add(settings.divider_rank_id)
-            if settings.divider_access_id: extra_cleanup_ids.add(settings.divider_access_id)
-            extra_cleanup_ids.update(settings.department_role_ids.values())
-            extra_cleanup_ids.update(settings.obsolete_department_role_ids)
-            for role in target.roles:
-                is_cleanup = False
-                if cleanup_ids and role.id in cleanup_ids:
-                    is_cleanup = True
-                elif role.name in cleanup_names:
-                    is_cleanup = True
-                elif role.id in extra_cleanup_ids:
-                    is_cleanup = True
-                elif role.id in (settings.base_role_id, settings.cadet_role_id):
-                    is_cleanup = True
-                if role.id in settings.ranks_map.values():
-                    is_cleanup = True
-                if is_cleanup and can_manage_role(bot_member, role):
-                    try:
-                        await target.remove_roles(role)
-                        removed_roles_list.append(clean_role_name(role.name))
-                    except Exception as exc:
-                        errors.append(f"{role.name}: {exc}")
-            
+            removed_roles_list, errors = await strip_service_roles(target, guild, bot_member, reason=role_reason)
             fired_role = guild.get_role(settings.fired_role_id)
             issued_roles_list = []
             if fired_role and fired_role not in target.roles and can_manage_role(bot_member, fired_role):
                 try:
-                    await target.add_roles(fired_role)
+                    await target.add_roles(fired_role, reason=role_reason)
                     issued_roles_list.append(clean_role_name(fired_role.name))
                 except Exception as exc:
                     errors.append(f"Уволен: {exc}")
@@ -1164,12 +1176,12 @@ class ResignationApproveModal(disnake.ui.Modal):
                 available = 32 - len("Уволен | ")
                 fired_nick = f"Уволен | {base_name[:available]}"
             try:
-                await target.edit(nick=fired_nick)
+                await target.edit(nick=fired_nick, reason=role_reason)
             except Exception as exc:
                 errors.append(f"Ошибка изменения ника: {exc}")
             
             update_application_status(self.app_id, "issued", member.id, str(member))
-            set_user_status(target.id, "fired")
+            release_user(target.id)
             add_audit_record(
                 action="Уволить",
                 target_user_id=target.id,
@@ -1269,9 +1281,22 @@ class ResignationRejectionReasonModal(disnake.ui.Modal):
         await interaction.response.defer(ephemeral=True)
         guild = interaction.guild
         member = interaction.user
-        app_id, user_id, user_name, nickname, static_id, rank, method, status, *_ = self.app_data
+        if not channel_matches(interaction, settings.resignation_review_channel_id):
+            await interaction.followup.send(
+                components=[v2_msg("Заявление рассматривается только в своём канале.")],
+                ephemeral=True,
+            )
+            return
+        if not can_manage_resignations(member):
+            await interaction.followup.send(components=[v2_msg("Недостаточно прав.")], ephemeral=True)
+            return
+        claimed = claim_application(self.interaction_message.id)
+        if not claimed:
+            await interaction.followup.send(components=[v2_msg("Заявление уже обработано.")], ephemeral=True)
+            return
+        app_id, user_id, user_name, nickname, static_id, rank, method, status, *_ = claimed
         reason_val = interaction.text_values["reason"].strip()
-        original_reason = _stored_application_reason(self.app_data) or _reason_from_message(self.interaction_message) or "Не указана"
+        original_reason = _stored_application_reason(claimed) or _reason_from_message(self.interaction_message) or "Не указана"
         update_application_status(app_id, "rejected", member.id, str(member))
         target = guild.get_member(user_id)
         if not target:
@@ -1317,56 +1342,69 @@ class ResignationRejectionReasonModal(disnake.ui.Modal):
             ephemeral=True,
         )
 from disnake.ext import tasks
-from database import add_or_update_user, get_user
-import asyncio
 class ApplicationsCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
+        self._missing_base_role_ids: set[int] = set()
         self.sync_db_task.start()
         self.expire_blacklist_task.start()
+        self.reopen_stuck_task.start()
     def cog_unload(self):
         self.sync_db_task.cancel()
         self.expire_blacklist_task.cancel()
+        self.reopen_stuck_task.cancel()
+    @tasks.loop(minutes=5)
+    async def reopen_stuck_task(self):
+        await self.bot.wait_until_ready()
+        applications, requests = reopen_stuck_claims(15)
+        if applications or requests:
+            logger.warning("Возвращены зависшие заявки: %s, рапорты: %s", applications, requests)
     @tasks.loop(minutes=2)
     async def expire_blacklist_task(self):
         await self.bot.wait_until_ready()
         from database import list_expired_blacklist
         from utils.helpers import take_blacklist
+        guild = self.bot.get_guild(settings.guild_id)
+        if guild is None:
+            return
         for row in list_expired_blacklist():
             user_id = row["user_id"]
-            for guild in self.bot.guilds:
-                errors = await take_blacklist(
-                    guild,
-                    user_id,
-                    reason="Срок ЧС истёк",
-                    actor=None,
-                )
-                if errors:
-                    logger.error("Снятие ЧС %s: %s", user_id, ", ".join(errors))
-                break
+            errors = await take_blacklist(
+                guild,
+                user_id,
+                reason="Срок ЧС истёк",
+                actor=None,
+            )
+            if errors:
+                logger.error("Снятие ЧС %s: %s", user_id, ", ".join(errors))
     @tasks.loop(minutes=10)
     async def sync_db_task(self):
         await self.bot.wait_until_ready()
-        if not self.bot.guilds:
+        guild = self.bot.get_guild(settings.guild_id)
+        if guild is None:
             return
-        guild = self.bot.guilds[0]
         base_role = guild.get_role(settings.base_role_id)
         if not base_role:
             return
-        synced_count = 0
+        missing = []
         for member in guild.members:
-            if base_role in member.roles:
-                user_db = get_user(member.id)
-                if not user_db:
-                    from utils.helpers import get_member_rank_index
-                    rank_idx = get_member_rank_index(member, guild)
-                    rank_name = settings.ranks[rank_idx] if rank_idx != -1 else "Неизвестно"
-                    static_id = "Не указан"
-                    add_or_update_user(member.id, member.display_name, static_id, rank_name, "active")
-                    synced_count += 1
-                    await asyncio.sleep(0.1)
-        if synced_count > 0:
-            logger.info(f"Авто-синхронизация БД: добавлено {synced_count} сотрудников.")
+            if getattr(member, "bot", False):
+                continue
+            if base_role in member.roles and not get_user(member.id):
+                missing.append(member)
+        current_ids = {member.id for member in missing}
+        if current_ids == self._missing_base_role_ids:
+            return
+        self._missing_base_role_ids = current_ids
+        if not missing:
+            return
+        preview = ", ".join(f"{member} ({member.id})" for member in missing[:15])
+        extra = f" и ещё {len(missing) - 15}" if len(missing) > 15 else ""
+        from utils.helpers import report_security
+        await report_security(
+            guild,
+            f"Базовая роль без кадровой записи ({len(missing)}): {preview}{extra}",
+        )
     async def init_panel(self):
         await send_v2_panel(self.bot, settings.application_panel_channel_id, "application")
         await send_v2_panel(self.bot, settings.resignation_panel_channel_id, "resignation")

@@ -78,23 +78,20 @@
 
 1. Убедитесь, что Docker установлен и запущен на вашей системе.
 2. Откройте терминал в папке с ботом (где находится файл `Dockerfile`).
-3. Соберите образ бота. Вы можете назвать его, например, `discord-bot`:
+3. В `.env` укажите `GUILD_ID` своего сервера. Без него бот не запустится.
+4. Запустите через compose. База и журналы пишутся в каталог `data/`, он сохраняется между пересозданиями контейнера:
    ```bash
-   docker build -t discord-bot .
-   ```
-4. Запустите контейнер в фоновом режиме:
-   ```bash
-   docker run -d --name my-discord-bot discord-bot
+   docker compose up -d --build
    ```
 
 Для просмотра логов работы бота в Docker используйте команду:
 ```bash
-docker logs -f my-discord-bot
+docker logs -f nataha_bot
 ```
 
 Чтобы остановить бота:
 ```bash
-docker stop my-discord-bot
+docker compose stop
 ```
 
 ## Структура проекта

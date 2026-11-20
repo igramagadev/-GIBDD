@@ -1,6 +1,9 @@
 .env
 logs/
 bot_database.db
+data/*.db
+data/*.db-*
+data/logs/
 __pycache__/
 *.pyc
 .venv/
