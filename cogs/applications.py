@@ -1,5 +1,6 @@
 from config import settings
 import logging
+import sqlite3
 from datetime import datetime
 import disnake
 from disnake.ext import commands
@@ -16,9 +17,12 @@ from database import (
     link_user_parent,
     release_user,
     reopen_stuck_claims,
+    sync_employee_records,
 )
 from utils.helpers import (
     clean_role_name,
+    member_rank_name,
+    plain_name,
     can_manage_role,
     can_manage_applications,
     can_manage_resignations,
@@ -1345,7 +1349,6 @@ from disnake.ext import tasks
 class ApplicationsCog(commands.Cog):
     def __init__(self, bot):
         self.bot = bot
-        self._missing_base_role_ids: set[int] = set()
         self.sync_db_task.start()
         self.expire_blacklist_task.start()
         self.reopen_stuck_task.start()
@@ -1386,25 +1389,24 @@ class ApplicationsCog(commands.Cog):
         base_role = guild.get_role(settings.base_role_id)
         if not base_role:
             return
-        missing = []
-        for member in guild.members:
-            if getattr(member, "bot", False):
+        if not guild.chunked:
+            await guild.chunk()
+        employees = []
+        for member in base_role.members:
+            roles = {role.id for role in member.roles}
+            if member.bot or settings.fired_role_id in roles or settings.blacklist_role_id in roles:
                 continue
-            if base_role in member.roles and not get_user(member.id):
-                missing.append(member)
-        current_ids = {member.id for member in missing}
-        if current_ids == self._missing_base_role_ids:
+            rank = ("Переаттестация" if settings.recertification_role_id in roles
+                    else member_rank_name(member, guild))
+            employees.append((member.id, plain_name(member.display_name), rank))
+        try:
+            changed = sync_employee_records(employees)
+        except sqlite3.Error:
+            logger.exception("Не удалось синхронизировать кадровые записи")
             return
-        self._missing_base_role_ids = current_ids
-        if not missing:
-            return
-        preview = ", ".join(f"{member} ({member.id})" for member in missing[:15])
-        extra = f" и ещё {len(missing) - 15}" if len(missing) > 15 else ""
-        from utils.helpers import report_security
-        await report_security(
-            guild,
-            f"Базовая роль без кадровой записи ({len(missing)}): {preview}{extra}",
-        )
+        if changed:
+            logger.info("Синхронизация кадровых записей: добавлено или обновлено %s", changed)
+
     async def init_panel(self):
         await send_v2_panel(self.bot, settings.application_panel_channel_id, "application")
         await send_v2_panel(self.bot, settings.resignation_panel_channel_id, "resignation")

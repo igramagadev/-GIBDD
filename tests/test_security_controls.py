@@ -1,7 +1,10 @@
+import asyncio
 import os
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
 
 
 class SecurityControlTests(unittest.TestCase):
@@ -81,6 +84,64 @@ class SecurityControlTests(unittest.TestCase):
         self.assertGreaterEqual(apps, 1)
         current = database.get_application_by_message_id(message_id)
         self.assertEqual(current[7], "pending")
+
+    def test_employee_sync_recovers_after_downtime(self):
+        from cogs import applications
+        db = self.database
+        base, rank, fired, blocked = [SimpleNamespace(id=i) for i in range(10, 14)]
+        guild = Mock(chunked=False, chunk=AsyncMock())
+        guild.get_role.side_effect = {10: base, 11: rank}.get
+        config = SimpleNamespace(guild_id=1, base_role_id=10, ranks=["Сержант"],
+                                 ranks_map={"Сержант": 11}, fired_role_id=12,
+                                 blacklist_role_id=13, recertification_role_id=14)
+        base.members = [
+            SimpleNamespace(id=i, roles=[base, rank, *extra], bot=i == 106, display_name="Отдел | Иван")
+            for i, extra in [(101, []), (102, []), (103, [fired]), (104, [blocked]),
+                             (105, []), (106, [])]
+        ]
+        db.add_or_update_user(102, "Имя из анкеты", "123", "Рядовой", "fired")
+        db.link_user_parent(102, 110)
+        db.add_to_blacklist(105, "Иван", "1", "причина", 9, "actor")
+        bot = Mock(wait_until_ready=AsyncMock())
+        bot.get_guild.return_value = guild
+        with patch.object(applications, "settings", config), patch.object(self.helpers, "settings", config):
+            asyncio.run(applications.ApplicationsCog.sync_db_task.coro(SimpleNamespace(bot=bot)))
+        guild.chunk.assert_awaited_once()
+        self.assertEqual(db.get_user(101)["nickname"], "Иван")
+        restored = db.get_user(102)
+        self.assertEqual([restored[k] for k in ("status", "rank", "nickname", "static_id", "parent_id")],
+                         ["active", "Сержант", "Имя из анкеты", "123", 110])
+        for user_id in (103, 104, 105, 106):
+            self.assertIsNone(db.get_user(user_id))
+        self.assertEqual(db.sync_employee_records([(102, "Иван", "Сержант")]), 0)
+
+    def test_promotion_request_outside_tree(self):
+        from cogs import staff_requests as requests
+        target = SimpleNamespace(id=120, roles=[])
+        guild = Mock()
+        guild.get_member.return_value = target
+        interaction = SimpleNamespace(user=SimpleNamespace(id=121, roles=[]), guild=guild,
+                                      response=AsyncMock())
+        self.database.add_or_update_user(120, "Иван", "1", "Рядовой", "active")
+        self.database.link_user_parent(120, 122)
+        config = SimpleNamespace(ranks=["Рядовой", "Старшина"], base_role_id=0,
+                                 fired_role_id=0, ss_role_id=0, leader_id=0)
+        async def exercise():
+            requests._set_req_session(121, {"target_id": 120, "old_rank": "Старшина"})
+            view = requests.StaffRequestActionSelectView()
+            for action in ("Promote", "Demote", "Fire"):
+                view.select_action._selected_values = [action]
+                await view.action_callback(interaction)
+        with patch.object(requests, "settings", config), patch.object(self.helpers, "settings", config), \
+                patch.object(requests, "member_rank_name", return_value="Рядовой"), \
+                patch.object(requests, "get_member_rank_index", return_value=1), \
+                patch.object(requests, "promotion_cooldown_notice", return_value=""), \
+                patch.object(requests, "_ephemeral_v2", new_callable=AsyncMock) as show_ranks, \
+                patch.object(requests, "_request_sessions", {}):
+            asyncio.run(exercise())
+            show_ranks.assert_awaited_once()
+            self.assertEqual(interaction.response.send_message.await_count, 2)
+            self.assertEqual(requests._get_req_session(121)["action"], "Promote")
 
     def test_staff_blacklist_flag_is_single_use(self):
         database = self.database

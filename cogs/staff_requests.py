@@ -90,10 +90,6 @@ class StaffRequestUserSelectView(disnake.ui.View):
         if refusal:
             await interaction.response.send_message(components=[v2_msg(refusal)], ephemeral=True)
             return
-        tree_block = command_refusal(interaction.user.id, target.id, actor_is_ss=can_manage_audit(interaction.user))
-        if tree_block:
-            await interaction.response.send_message(components=[v2_msg(tree_block)], ephemeral=True)
-            return
         _set_req_session(interaction.user.id, {
             "target_id": target.id,
             "target_name": target.display_name,
@@ -125,12 +121,16 @@ class StaffRequestActionSelectView(disnake.ui.View):
         if not session:
             await interaction.response.send_message(components=[v2_msg("Сессия истекла.")], ephemeral=True)
             return
-        session["action"] = action
         target = interaction.guild.get_member(session["target_id"]) if interaction.guild else None
         refusal = employee_refusal(target, get_user(session["target_id"]), self_target=False)
         if refusal:
             await interaction.response.send_message(components=[v2_msg(refusal)], ephemeral=True)
             return
+        if action in ("Demote", "Fire"):
+            tree_block = command_refusal(interaction.user.id, target.id, actor_is_ss=can_manage_audit(interaction.user))
+            if tree_block:
+                await interaction.response.send_message(components=[v2_msg(tree_block)], ephemeral=True)
+                return
         if action == "Fire":
             stored = get_user(session["target_id"])
             penalty = punitive_refusal(
@@ -143,10 +143,15 @@ class StaffRequestActionSelectView(disnake.ui.View):
             if penalty:
                 await interaction.response.send_message(components=[v2_msg(penalty)], ephemeral=True)
                 return
+            session["action"] = action
             await interaction.response.send_modal(StaffRequestFireModal())
         else:
-            current_rank = session["old_rank"]
-            idx = settings.ranks.index(current_rank) if current_rank in settings.ranks else -1
+            current_rank = member_rank_name(target, interaction.guild)
+            if current_rank is None:
+                await interaction.response.send_message(components=[v2_msg("У сотрудника нет роли звания.")], ephemeral=True)
+                return
+            session["old_rank"] = current_rank
+            idx = settings.ranks.index(current_rank)
             performer_rank_idx = get_member_rank_index(interaction.user, interaction.guild)
             if performer_rank_idx == -1:
                 await interaction.response.send_message(
@@ -172,6 +177,7 @@ class StaffRequestActionSelectView(disnake.ui.View):
                 notice = promotion_cooldown_notice(session["target_id"], current_rank)
                 if notice:
                     prompt = f"{prompt}\n\n{notice}"
+            session["action"] = action
             await _ephemeral_v2(interaction, prompt, StaffRequestRankSelectView(valid_ranks))
 class StaffRequestRankSelectView(disnake.ui.View):
     def __init__(self, valid_ranks: list[str]):

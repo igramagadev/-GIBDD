@@ -465,6 +465,45 @@ def add_or_update_user(user_id: int, nickname: str, static_id: str,
     finally:
         conn.close()
 
+def sync_employee_records(members: list[tuple[int, str, str | None]]) -> int:
+    """Обновить кадровые записи по ролям, сохранив анкету и подчинение."""
+    conn = _connect()
+    changed = 0
+    try:
+        with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            blocked = {
+                row["user_id"] for row in conn.execute("SELECT user_id, expires_at FROM blacklist")
+                if _blacklist_active(row["expires_at"])
+            }
+            now = _now()
+            for user_id, nickname, rank in members:
+                if user_id in blocked:
+                    continue
+                row = conn.execute(
+                    "SELECT nickname, rank, status FROM users WHERE user_id = ?", (user_id,)
+                ).fetchone()
+                if row is None:
+                    conn.execute(
+                        "INSERT INTO users (user_id, nickname, static_id, rank, status, updated_at) "
+                        "VALUES (?, ?, 'Не указан', ?, 'active', ?)",
+                        (user_id, nickname, rank or "Неизвестно", now),
+                    )
+                    _ensure_self(conn, user_id)
+                else:
+                    name = nickname if row["nickname"] in ("", "—", "Не указан") else row["nickname"]
+                    current_rank = rank or row["rank"]
+                    if (name, current_rank, "active") == tuple(row):
+                        continue
+                    conn.execute(
+                        "UPDATE users SET nickname = ?, rank = ?, status = 'active', updated_at = ? "
+                        "WHERE user_id = ?", (name, current_rank, now, user_id),
+                    )
+                changed += 1
+        return changed
+    finally:
+        conn.close()
+
 def get_user(user_id: int) -> dict | None:
     conn = _connect()
     try:
