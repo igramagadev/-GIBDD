@@ -62,50 +62,124 @@ def _roster_line(mention: str, name: str, rank: str, position: str, static_id: s
     return f"- {mention} · **{shown_name}** — {shown_rank} · {shown_position} · `{static}`"
 
 
-def _section_text(title: str, lines: list[str]) -> str:
-    body = "\n".join(lines) if lines else "- никого"
-    return f"### {title}\n{body}"
+# Discord rejects the whole message when component text sums past 4000.
+_CPPS_PAGE_LIMIT = 3900
+_CPPS_PAGE_MARKER_RESERVE = 16
 
 
-def _split_text(text: str, limit: int = 3900) -> list[str]:
-    if len(text) <= limit:
-        return [text]
-    chunks: list[str] = []
-    current: list[str] = []
-    size = 0
-    for line in text.split("\n"):
-        piece = line + "\n"
-        if current and size + len(piece) > limit:
-            chunks.append("".join(current).rstrip())
-            current = [piece]
-            size = len(piece)
-        else:
-            current.append(piece)
-            size += len(piece)
-    if current:
-        chunks.append("".join(current).rstrip())
-    return chunks
+def _cpps_header(total: int, index: int | None = None, page_count: int = 1) -> str:
+    header = f"# Состав ЦППС\nСотрудников в отделе: **{total}**"
+    if index is not None and page_count > 1:
+        header += f" · {index}/{page_count}"
+    return header
+
+
+def _cpps_heading(title: str, continued: bool) -> str:
+    if continued:
+        return f"### {title} · продолжение"
+    return f"### {title}"
+
+
+def _paginate_cpps(total: int, sections: list[tuple[str, list[str]]]) -> list[list[str]]:
+    budget = _CPPS_PAGE_LIMIT - len(_cpps_header(total)) - _CPPS_PAGE_MARKER_RESERVE
+    pages: list[list[str]] = [[]]
+    used = 0
+
+    def new_page() -> None:
+        nonlocal used
+        if not pages[-1]:
+            return
+        pages.append([])
+        used = 0
+
+    for title, lines in sections:
+        body = list(lines) if lines else ["- никого"]
+        continued = False
+        offset = 0
+        guard = 0
+        guard_limit = (sum(len(line) for line in body) + len(body) + 5) * 3
+        while offset < len(body):
+            guard += 1
+            if guard > guard_limit:
+                break
+            prefix = _cpps_heading(title, continued) + "\n"
+            if len(prefix) >= budget:
+                prefix = prefix[: budget - 1]
+                if not prefix.endswith("\n"):
+                    prefix = prefix[:-1] + "\n"
+            if pages[-1] and used + len(prefix) + 1 > budget:
+                new_page()
+                continue
+            room = budget - used - len(prefix)
+            chunk: list[str] = []
+            while offset < len(body) and room > 0:
+                line = body[offset]
+                gap = 0 if not chunk else 1
+                if gap + len(line) <= room:
+                    chunk.append(line)
+                    room -= gap + len(line)
+                    offset += 1
+                    continue
+                if chunk or used:
+                    break
+                cut = min(len(line), room - gap)
+                if cut < 1:
+                    break
+                chunk.append(line[:cut])
+                body[offset] = line[cut:]
+                if not body[offset]:
+                    offset += 1
+                break
+            if not chunk:
+                if used:
+                    new_page()
+                    continue
+                offset += 1
+                continue
+            pages[-1].append(prefix + "\n".join(chunk))
+            used += len(pages[-1][-1])
+            continued = True
+            if offset < len(body):
+                new_page()
+    if not pages[-1] and len(pages) > 1:
+        pages.pop()
+    return pages or [[]]
+
+
+def _cpps_pages(total: int, sections: list[tuple[str, list[str]]]) -> list[tuple[str, list[str]]]:
+    blocks_per_page = _paginate_cpps(total, sections)
+    page_count = len(blocks_per_page)
+    pages = []
+    for index, blocks in enumerate(blocks_per_page, start=1):
+        pages.append((_cpps_header(total, index, page_count), blocks))
+    return pages
+
+
+def _cpps_page_text_length(header: str, blocks: list[str]) -> int:
+    return len(header) + sum(len(block) for block in blocks)
 
 
 def build_cpps_roster_components(total: int, sections: list[tuple[str, list[str]]]):
     import disnake
-    blocks = [
-        disnake.ui.TextDisplay(
-            f"# Состав ЦППС\nСотрудников в отделе: **{total}**"
-        ),
-        disnake.ui.Separator(divider=True, spacing=disnake.SeparatorSpacing.small),
-    ]
-    for index, (title, lines) in enumerate(sections):
-        if index:
-            blocks.append(disnake.ui.Separator(divider=True, spacing=disnake.SeparatorSpacing.large))
-        for chunk in _split_text(_section_text(title, lines)):
-            blocks.append(disnake.ui.TextDisplay(chunk))
-    return [
-        disnake.ui.Container(
-            *blocks,
-            accent_colour=disnake.Colour(0x2C2F33),
-        )
-    ]
+    messages = []
+    for header, blocks in _cpps_pages(total, sections):
+        children = [
+            disnake.ui.TextDisplay(header),
+            disnake.ui.Separator(divider=True, spacing=disnake.SeparatorSpacing.small),
+        ]
+        for index, block in enumerate(blocks):
+            if index:
+                children.append(
+                    disnake.ui.Separator(divider=True, spacing=disnake.SeparatorSpacing.large)
+                )
+            children.append(disnake.ui.TextDisplay(block))
+        messages.append([
+            disnake.ui.Container(
+                *children,
+                accent_colour=disnake.Colour(0x2C2F33),
+            )
+        ])
+    return messages
 
 
 def _is_roster_message(message) -> bool:
@@ -173,32 +247,34 @@ async def update_cpps_roster(guild):
     senior = grouped["senior"]
     teachers = grouped["teachers"]
     total = len(leadership) + len(senior) + len(teachers)
-    components = build_cpps_roster_components(total, [
+    pages = build_cpps_roster_components(total, [
         (f"Руководство · {len(leadership)}", [item["line"] for item in leadership]),
         (f"Старший состав · {len(senior)}", [item["line"] for item in senior]),
         (f"Преподаватели · {len(teachers)}", [item["line"] for item in teachers]),
     ])
     mentions = disnake.AllowedMentions.none()
     try:
-        latest = None
-        stale = []
-        async for message in channel.history(limit=30):
+        existing = []
+        legacy = []
+        async for message in channel.history(limit=50):
             if message.author.id != guild.me.id or not _is_roster_message(message):
                 continue
-            if latest is None and getattr(message.flags, "is_components_v2", False):
-                latest = message
+            if getattr(message.flags, "is_components_v2", False):
+                existing.append(message)
             else:
-                stale.append(message)
-        if latest is not None:
-            try:
-                await latest.edit(components=components, allowed_mentions=mentions)
-            except Exception:
-                logger.exception("Не удалось обновить состав ЦППС, отправляю заново")
+                legacy.append(message)
+        existing.reverse()
+        for index, components in enumerate(pages):
+            if index < len(existing):
+                try:
+                    await existing[index].edit(components=components, allowed_mentions=mentions)
+                except disnake.NotFound:
+                    await channel.send(components=components, allowed_mentions=mentions)
+            else:
                 await channel.send(components=components, allowed_mentions=mentions)
-                stale.append(latest)
-        else:
-            await channel.send(components=components, allowed_mentions=mentions)
-        for message in stale:
+        for message in existing[len(pages):]:
+            legacy.append(message)
+        for message in legacy:
             try:
                 await message.delete()
             except Exception:
