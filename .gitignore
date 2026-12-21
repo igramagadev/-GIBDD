@@ -11,3 +11,15 @@ venv/
 disabled_features.py
 backups/
 .ruff_cache/
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+.env.*
+!.env.example
+*.log
+*.log.[0-9]*
+.DS_Store
+build/inventory/

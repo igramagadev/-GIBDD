@@ -1,9 +1,11 @@
+from utils.role_policy import change_nick, change_roles
+from utils.operations import ERROR, complete, prepare
 import disnake
 from disnake.ext import commands
 import logging
 import time
-from config.constants import settings
-from database import get_user, add_or_update_user, add_audit_record, add_staff_request, get_staff_request_by_message_id, claim_staff_request, update_staff_request_status, command_refusal, release_user, consume_staff_blacklist
+from config.settings import settings
+from database import get_user, add_staff_request, get_staff_request_by_message_id, claim_staff_request, update_staff_request_status, command_refusal
 from utils.helpers import (
     v2_msg,
     can_manage_audit,
@@ -476,7 +478,10 @@ class StaffRequestApprovalView(disnake.ui.View):
                 update_staff_request_status(interaction.message.id, "pending")
                 await interaction.followup.send(components=[v2_msg(penalty)], ephemeral=True)
                 return
-            role_reason = discord_reason("Рапорт увольнение", interaction.user.id, target_id)
+            op = await prepare(interaction, target, f"fire:{interaction.message.id}")
+            if not op:
+                return
+            role_reason = discord_reason("Рапорт увольнение", interaction.user.id, target_id) + f" op:{op}"
             bot_member = interaction.guild.get_member(interaction.client.user.id)
             fired_role = interaction.guild.get_role(settings.fired_role_id)
             removed_names, errors = await strip_service_roles(
@@ -484,37 +489,38 @@ class StaffRequestApprovalView(disnake.ui.View):
             )
             try:
                 if fired_role and can_manage_role(bot_member, fired_role):
-                    await target.add_roles(fired_role, reason=role_reason)
+                    await change_roles(target, fired_role, reason=role_reason)
                 base_name = target.display_name
                 if " | " in base_name:
                     base_name = base_name.split(" | ")[-1].strip()
                 fired_nick = f"Уволен | {base_name}"
                 if len(fired_nick) > 32:
                     fired_nick = f"Уволен | {base_name[:(32-len('Уволен | '))]}"
-                await target.edit(nick=fired_nick, reason=role_reason)
+                await change_nick(target, nick=fired_nick, reason=role_reason)
             except Exception as e:
                 errors.append(str(e))
                 
-            add_audit_record(
-                action="Уволить",
-                target_user_id=target_id,
-                target_user_name=str(target),
-                target_static_id=static_id,
-                target_rank=old_rank,
-                target_position="",
-                method="Рапорт командира",
-                reason=reason,
-                performed_by_id=interaction.user.id,
-                performed_by_name=str(interaction.user),
-                issued_roles="Уволен",
-                removed_roles=", ".join(removed_names) if removed_names else "Нет"
-            )
+            if not await complete(
+                interaction, op, errors, staff=interaction.message.id, dismiss=True,
+                employee=(user_db["nickname"], static_id, old_rank, "fired") if user_db else None,
+                audit=dict(
+                    action="Уволить",
+                    target_user_id=target_id,
+                    target_user_name=str(target),
+                    target_static_id=static_id,
+                    target_rank=old_rank,
+                    target_position="",
+                    method="Рапорт командира",
+                    reason=reason,
+                    performed_by_id=interaction.user.id,
+                    performed_by_name=str(interaction.user),
+                    issued_roles="Уволен",
+                    removed_roles=", ".join(removed_names) if removed_names else "Нет"
+                ),
+            ):
+                return
             
-            if user_db:
-                add_or_update_user(target_id, user_db["nickname"], static_id, old_rank, "fired")
-            release_user(target_id)
             asyncio.create_task(update_cpps_roster(interaction.guild))
-            update_staff_request_status(interaction.message.id, "approved")
             confirm_row = None
             status_text = f"Одобрено {interaction.user.mention}"
             if want_bl:
@@ -542,29 +548,37 @@ class StaffRequestApprovalView(disnake.ui.View):
             
         else:
             audit_action = "Повысить" if action == "Promote" else "Понизить"
+            op = await prepare(interaction, target, f"{action}:{interaction.message.id}:{new_rank}")
+            if not op:
+                return
             bot_member = interaction.guild.get_member(interaction.client.user.id)
             issued_roles, removed_roles, errors = await sync_user_roles_and_nickname(
                 target,
                 interaction.guild,
                 new_rank,
                 bot_member,
-                reason=discord_reason(audit_action, interaction.user.id, target_id),
+                reason=discord_reason(audit_action, interaction.user.id, target_id) + f" op:{op}",
             )
             
-            add_audit_record(
-                action=audit_action,
-                target_user_id=target_id,
-                target_user_name=str(target),
-                target_static_id=static_id,
-                target_rank=new_rank,
-                target_position="",
-                method="Рапорт командира",
-                reason=reason,
-                performed_by_id=interaction.user.id,
-                performed_by_name=str(interaction.user),
-                issued_roles=", ".join(issued_roles),
-                removed_roles=", ".join(removed_roles)
-            )
+            if not await complete(
+                interaction, op, errors, staff=interaction.message.id,
+                employee=(user_db["nickname"], static_id, new_rank, "active") if user_db else None,
+                audit=dict(
+                    action=audit_action,
+                    target_user_id=target_id,
+                    target_user_name=str(target),
+                    target_static_id=static_id,
+                    target_rank=new_rank,
+                    target_position="",
+                    method="Рапорт командира",
+                    reason=reason,
+                    performed_by_id=interaction.user.id,
+                    performed_by_name=str(interaction.user),
+                    issued_roles=", ".join(issued_roles),
+                    removed_roles=", ".join(removed_roles)
+                ),
+            ):
+                return
             from cogs.audit import build_audit_container, post_audit_container
             action_verb = "повышает" if action == "Promote" else "понижает"
             submitted_by = (req.get("submitter_mention") or "").strip() or _report_author_mention(interaction.message)
@@ -584,8 +598,6 @@ class StaffRequestApprovalView(disnake.ui.View):
                 ),
             )
             
-            if user_db:
-                add_or_update_user(target_id, user_db["nickname"], static_id, new_rank, "active")
 
             assigned_dept = member_department(target, interaction.guild)
             pings = separate_battalion_pings(assigned_dept)
@@ -609,7 +621,6 @@ class StaffRequestApprovalView(disnake.ui.View):
                     logger.error(f"Не удалось отправить уведомление о зачислении: {e}")
 
             asyncio.create_task(update_cpps_roster(interaction.guild))
-            update_staff_request_status(interaction.message.id, "approved")
             
             container = build_request_container(
                 target_mention=target_mention,
@@ -698,13 +709,7 @@ class StaffBlacklistConfirmView(disnake.ui.View):
         if penalty:
             await interaction.followup.send(components=[v2_msg(penalty)], ephemeral=True)
             return
-        req = consume_staff_blacklist(interaction.message.id)
-        if not req:
-            await interaction.followup.send(
-                components=[v2_msg("ЧС по этому рапорту уже подтверждён.")],
-                ephemeral=True,
-            )
-            return
+        req = current
         nickname = (user_db or {}).get("nickname") or "Неизвестно"
         static_id = (user_db or {}).get("static_id") or "Не указан"
         errors = await give_blacklist(
@@ -716,7 +721,11 @@ class StaffBlacklistConfirmView(disnake.ui.View):
             reason=req.get("reason") or "Рапорт",
             duration_str=req.get("bl_duration") or "",
             added_by=interaction.user,
+            confirmation=interaction.message.id,
         )
+        if ERROR in errors:
+            await interaction.followup.send(ERROR, ephemeral=True)
+            return
         container = build_request_container(
             target_mention=req.get("target_mention") or f"<@{req['target_id']}>",
             action=req.get("action") or "Fire",

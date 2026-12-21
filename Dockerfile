@@ -1,4 +1,4 @@
-FROM python:3.11-slim
+FROM python:3.11-slim@sha256:d53230baf257e695b3d3096b8bfe47bb24ebde171eb74b9d3c5164cf017849cf
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
@@ -11,13 +11,10 @@ WORKDIR /app
 RUN useradd --create-home --uid 1000 --shell /usr/sbin/nologin bot
 
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt
+RUN pip install --require-hashes --no-cache-dir -r requirements.txt
 
 COPY . .
-RUN chmod 755 /app/docker-entrypoint.sh \
-    && mkdir -p /app/data/logs \
-    && chown -R bot:bot /app
+RUN mkdir -p /app/data/logs && chown -R bot:bot /app/data
 
 USER bot
-
-ENTRYPOINT ["/app/docker-entrypoint.sh"]
+ENTRYPOINT ["python", "-u", "main.py"]

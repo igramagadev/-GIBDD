@@ -1,3 +1,5 @@
+from utils.role_policy import change_nick, change_roles
+from utils.operations import complete, prepare
 import logging
 import time
 from datetime import datetime
@@ -5,13 +7,8 @@ import disnake
 from disnake.ext import commands
 from config.settings import settings
 from database import (
-    add_audit_record,
     get_user,
-    add_or_update_user,
-    set_user_status,
     command_refusal,
-    link_user_parent,
-    release_user,
 )
 from utils.helpers import (
     clean_role_name,
@@ -24,7 +21,6 @@ from utils.helpers import (
     v2_msg,
     get_staff_title,
     get_member_rank_index,
-    is_rank_sergeant_or_above,
     list_departments,
     member_department,
     sanitize_user_text,
@@ -237,33 +233,34 @@ class AuditAcceptModal(disnake.ui.Modal):
                 ephemeral=True
             )
             return
-        if not link_user_parent(target.id, performer.id):
-            await interaction.followup.send(components=[v2_msg("Не удалось записать подчинение. Принятие остановлено.")], ephemeral=True)
+        op = await prepare(interaction, target, f"accept:{rank_val}")
+        if not op:
             return
         bot_member = guild.get_member(interaction.client.user.id)
         from utils.helpers import sync_user_roles_and_nickname
         issued_roles, removed_roles, errors = await sync_user_roles_and_nickname(
             target, guild, rank_val, bot_member,
-            reason=discord_reason("Принять", performer.id, target.id),
+            reason=discord_reason("Принять", performer.id, target.id) + f" op:{op}",
         )
-        if not add_audit_record(
-            action="Принять",
-            target_user_id=target.id,
-            target_user_name=str(target),
-            target_static_id=static_id_val,
-            target_rank=rank_val,
-            target_position="",
-            method=method_val,
-            reason=reason_val,
-            performed_by_id=performer.id,
-            performed_by_name=str(performer),
-            issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
-            removed_roles="Нет"
+        if not await complete(
+            interaction, op, errors, parent=performer.id,
+            employee=(target.display_name, static_id_val, rank_val, "active"),
+            audit=dict(
+                action="Принять",
+                target_user_id=target.id,
+                target_user_name=str(target),
+                target_static_id=static_id_val,
+                target_rank=rank_val,
+                target_position="",
+                method=method_val,
+                reason=reason_val,
+                performed_by_id=performer.id,
+                performed_by_name=str(performer),
+                issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
+                removed_roles="Нет"
+            ),
         ):
-            errors.append("Запись аудита не сохранена")
-        add_or_update_user(target.id, target.display_name, static_id_val, rank_val, "active")
-        if not link_user_parent(target.id, performer.id):
-            errors.append("Не удалось записать подчинение")
+            return
         audit_reason = method_val
         if reason_val:
             audit_reason += f" ({reason_val})"
@@ -395,18 +392,20 @@ class AuditDismissReasonModal(disnake.ui.Modal):
         static_id_input = interaction.text_values.get("static_id")
         if static_id_input and user_db:
             static_id = static_id_input.strip()
-            add_or_update_user(target_id, user_db["nickname"], static_id, user_db["rank"], user_db["status"])
             session["static_id"] = static_id
         else:
             static_id = user_db["static_id"] if user_db else "Не указан"
-        role_reason = discord_reason("Уволить", performer.id, target.id)
+        op = await prepare(interaction, target, "fire")
+        if not op:
+            return
+        role_reason = discord_reason("Уволить", performer.id, target.id) + f" op:{op}"
         bot_member = guild.get_member(interaction.client.user.id)
         removed_roles_list, errors = await strip_service_roles(target, guild, bot_member, reason=role_reason)
         fired_role = guild.get_role(settings.fired_role_id)
         issued_roles_list = []
         if fired_role and fired_role not in target.roles and can_manage_role(bot_member, fired_role):
             try:
-                await target.add_roles(fired_role, reason=role_reason)
+                await change_roles(target, fired_role, reason=role_reason)
                 issued_roles_list.append(clean_role_name(fired_role.name))
             except Exception as exc:
                 errors.append(f"Уволен: {exc}")
@@ -423,24 +422,28 @@ class AuditDismissReasonModal(disnake.ui.Modal):
             available = 32 - len("Уволен | ")
             fired_nick = f"Уволен | {base_name[:available]}"
         try:
-            await target.edit(nick=fired_nick, reason=role_reason)
+            await change_nick(target, nick=fired_nick, reason=role_reason)
         except Exception as exc:
             errors.append(f"Ошибка изменения ника: {exc}")
-        add_audit_record(
-            action="Уволить",
-            target_user_id=target.id,
-            target_user_name=str(target),
-            target_static_id=static_id,
-            target_rank="",
-            target_position="",
-            method="",
-            reason=reason_val,
-            performed_by_id=performer.id,
-            performed_by_name=str(performer),
-            issued_roles=", ".join(issued_roles_list) if issued_roles_list else "Нет",
-            removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет"
-        )
-        release_user(target.id)
+        if not await complete(
+            interaction, op, errors, dismiss=True,
+            employee=(user_db["nickname"], static_id, user_db["rank"], "fired") if user_db else None,
+            audit=dict(
+                action="Уволить",
+                target_user_id=target.id,
+                target_user_name=str(target),
+                target_static_id=static_id,
+                target_rank="",
+                target_position="",
+                method="",
+                reason=reason_val,
+                performed_by_id=performer.id,
+                performed_by_name=str(performer),
+                issued_roles=", ".join(issued_roles_list) if issued_roles_list else "Нет",
+                removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет"
+            ),
+        ):
+            return
 
         bl_decision = interaction.text_values.get("bl_decision", "").strip().lower()
         want_bl = bl_decision in ("да", "yes", "д", "y", "+")
@@ -565,9 +568,6 @@ class AuditPromoteDemoteReasonModal(disnake.ui.Modal):
         static_id_input = interaction.text_values.get("static_id")
         if static_id_input:
             session["static_id"] = static_id_input.strip()
-            user_db = get_user(target_id)
-            if user_db:
-                add_or_update_user(target_id, user_db["nickname"], session["static_id"], user_db["rank"], user_db["status"])
         action = session["action"]
         static_id = session["static_id"]
         old_rank = session["old_rank"]
@@ -593,31 +593,36 @@ class AuditPromoteDemoteReasonModal(disnake.ui.Modal):
         if action == "Demote" and (target_index < 0 or new_index >= target_index):
             await interaction.followup.send(components=[v2_msg("Понижение не совпадает с текущей ролью звания.")], ephemeral=True)
             return
+        op = await prepare(interaction, target, f"{action}:{new_rank}")
+        if not op:
+            return
         bot_member = guild.get_member(interaction.client.user.id)
         from utils.helpers import sync_user_roles_and_nickname
         issued_roles, removed_roles_list, errors = await sync_user_roles_and_nickname(
             target, guild, new_rank, bot_member,
-            reason=discord_reason("Звание", performer.id, target.id),
+            reason=discord_reason("Звание", performer.id, target.id) + f" op:{op}",
         )
         action_verb = "повышает" if action == "Promote" else "понижает"
         audit_action = "Повысить" if action == "Promote" else "Понизить"
-        add_audit_record(
-            action=audit_action,
-            target_user_id=target.id,
-            target_user_name=str(target),
-            target_static_id=static_id,
-            target_rank=new_rank,
-            target_position="",
-            method="",
-            reason=f"С {old_rank} на {new_rank}. {reason_val}",
-            performed_by_id=performer.id,
-            performed_by_name=str(performer),
-            issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
-            removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет",
-        )
         user_db = get_user(target.id)
-        if user_db:
-            add_or_update_user(target.id, user_db["nickname"], user_db["static_id"], new_rank, "active")
+        if not await complete(
+            interaction, op, errors, employee=(user_db["nickname"], static_id, new_rank, "active") if user_db else None,
+            audit=dict(
+                action=audit_action,
+                target_user_id=target.id,
+                target_user_name=str(target),
+                target_static_id=static_id,
+                target_rank=new_rank,
+                target_position="",
+                method="",
+                reason=f"С {old_rank} на {new_rank}. {reason_val}",
+                performed_by_id=performer.id,
+                performed_by_name=str(performer),
+                issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
+                removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет",
+            ),
+        ):
+            return
         await post_audit_container(
             guild,
             build_audit_container(
@@ -626,11 +631,6 @@ class AuditPromoteDemoteReasonModal(disnake.ui.Modal):
                 issued_roles=", ".join(issued_roles) if issued_roles else None,
                 removed_roles=", ".join(removed_roles_list) if removed_roles_list else None,
             ),
-        )
-        logger.info(
-            "КАДРОВЫЙ АУДИТ | %s | Сотрудник: %s (ID: %s) | Static ID: %s | С %s на %s | Причина: %s | Снял: %s | Выдал: %s | Выполнил: %s (ID: %s)",
-            audit_action.upper(), target, target.id, static_id, old_rank, new_rank, reason_val,
-            ", ".join(removed_roles_list), ", ".join(issued_roles), performer, performer.id
         )
         import asyncio
         from utils.roster_generator import update_cpps_roster
@@ -908,7 +908,7 @@ class AuditPromoteConfirmView(disnake.ui.View):
             action_row,
             accent_colour=disnake.Colour(0x2C2F33)
         )
-        msg = await interaction.response.edit_message(components=[card])
+        await interaction.response.edit_message(components=[card])
         interaction.bot._connection.store_view(rank_view, interaction.message.id)
 
     @disnake.ui.button(label="Отмена", style=disnake.ButtonStyle.danger, custom_id="audit:promote_cancel")
@@ -1038,9 +1038,6 @@ class AuditTransferReasonModal(disnake.ui.Modal):
         static_id_input = interaction.text_values.get("static_id")
         if static_id_input:
             session["static_id"] = static_id_input.strip()
-            user_db = get_user(target_id)
-            if user_db:
-                add_or_update_user(target_id, user_db["nickname"], session["static_id"], user_db["rank"], user_db["status"])
         static_id = session["static_id"]
         old_dept = session["old_department"]
         new_dept = session["new_department"]
@@ -1059,26 +1056,34 @@ class AuditTransferReasonModal(disnake.ui.Modal):
         if not old_rank:
             await interaction.followup.send(components=[v2_msg("У сотрудника нет роли звания. Перевод остановлен.")], ephemeral=True)
             return
+        op = await prepare(interaction, target, f"transfer:{new_dept}")
+        if not op:
+            return
         bot_member = guild.get_member(interaction.client.user.id)
         from utils.helpers import sync_user_roles_and_nickname
         issued_roles, removed_roles_list, errors = await sync_user_roles_and_nickname(
             target, guild, old_rank, bot_member, override_dept=new_dept,
-            reason=discord_reason("Перевод", performer.id, target.id),
+            reason=discord_reason("Перевод", performer.id, target.id) + f" op:{op}",
         )
-        add_audit_record(
-            action="Перевод",
-            target_user_id=target.id,
-            target_user_name=str(target),
-            target_static_id=static_id,
-            target_rank="",
-            target_position=new_dept,
-            method="",
-            reason=f"Из {old_dept} в {new_dept}. {reason_val}",
-            performed_by_id=performer.id,
-            performed_by_name=str(performer),
-            issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
-            removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет",
-        )
+        user_db = get_user(target.id)
+        if not await complete(
+            interaction, op, errors, employee=(user_db["nickname"], static_id, user_db["rank"], user_db["status"]) if user_db and static_id_input else None,
+            audit=dict(
+                action="Перевод",
+                target_user_id=target.id,
+                target_user_name=str(target),
+                target_static_id=static_id,
+                target_rank="",
+                target_position=new_dept,
+                method="",
+                reason=f"Из {old_dept} в {new_dept}. {reason_val}",
+                performed_by_id=performer.id,
+                performed_by_name=str(performer),
+                issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
+                removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет",
+            ),
+        ):
+            return
         await post_audit_container(
             guild,
             build_audit_container(
@@ -1102,10 +1107,6 @@ class AuditTransferReasonModal(disnake.ui.Modal):
             accent_colour=disnake.Colour(0x2C2F33)
         )
         await send_dm(target, components=[dm_container])
-        logger.info(
-            "ПЕРЕВОД | Сотрудник: %s (ID: %s) | Static ID: %s | Из: %s | В: %s | Причина: %s | Выполнил: %s (ID: %s)",
-            target, target.id, static_id, old_dept, new_dept, reason_val, performer, performer.id
-        )
         response = f"{target.mention}: {old_dept} → {new_dept}"
         if errors:
             response += f"\nОшибки: {', '.join(errors)}"
@@ -1216,7 +1217,7 @@ class AuditBlacklistAddModal(disnake.ui.Modal):
         )
         done = f"Пользователь <@{target_id}> занесен в ЧС."
         if bl_errors:
-            done += "\nОшибки: " + ", ".join(bl_errors)
+            done = "Проверьте результат операции ЧС. Ошибки: " + ", ".join(bl_errors)
         await interaction.followup.send(components=[v2_msg(done)], ephemeral=True)
 
 class AuditBlacklistRemoveModal(disnake.ui.Modal):
@@ -1291,7 +1292,7 @@ class AuditBlacklistRemoveModal(disnake.ui.Modal):
         )
         done = f"Пользователь <@{target_id}> вынесен из ЧС."
         if bl_errors:
-            done += "\nОшибки: " + ", ".join(bl_errors)
+            done = "Проверьте результат операции ЧС. Ошибки: " + ", ".join(bl_errors)
         await interaction.followup.send(components=[v2_msg(done)], ephemeral=True)
 
 class AuditActionView(disnake.ui.View):

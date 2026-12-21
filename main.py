@@ -1,15 +1,16 @@
 import asyncio
+import os
 import logging
 
 import disnake
 from disnake.ext import commands
 
 from config.settings import settings
-from database import checkpoint_db, init_db, reopen_stuck_claims
+from utils.role_policy import unsafe_bot, grant_ids, TEMP_ADMIN_ID
+from database import pending_operations, checkpoint_db, init_db, reopen_stuck_claims
 from utils.logging_setup import log_access, setup_logging
 from views.persistent_panels import PERSISTENT_VIEWS
 
-setup_logging()
 logger = logging.getLogger("bot")
 
 COGS = (
@@ -20,7 +21,7 @@ COGS = (
 
 def install_guild_gate(bot: commands.Bot) -> None:
     state = bot._connection
-    original = state.parse_interaction_create
+    original = state.parsers["INTERACTION_CREATE"]
 
     def parse_interaction_create(data: dict) -> None:
         raw_guild = data.get("guild_id")
@@ -28,11 +29,11 @@ def install_guild_gate(bot: commands.Bot) -> None:
         if guild_id == settings.guild_id:
             original(data)
             return
-        user_id = int((data.get("member") or data.get("user") or {}).get("id") or 0)
+        user_id = int(((data.get("member") or {}).get("user") or data.get("user") or {}).get("id") or 0)
         log_access("foreign_guild", actor_id=user_id, allowed=False, detail=str(guild_id))
         asyncio.get_running_loop().create_task(_reject_foreign_interaction(bot, data))
 
-    state.parse_interaction_create = parse_interaction_create
+    state.parsers["INTERACTION_CREATE"] = parse_interaction_create
 
 async def _reject_foreign_interaction(bot: commands.Bot, data: dict) -> None:
     try:
@@ -52,9 +53,13 @@ class GibddBot(commands.Bot):
         intents.message_content = False
         super().__init__(command_prefix=commands.when_mentioned, intents=intents)
         self._panels_initialized = False
+        self.security_stop = False
 
     def setup_bot(self) -> None:
         init_db()
+
+        for row in pending_operations():
+            logger.error("event=reconcile op=%s guild=%s actor=%s target=%s state=%s", *row)
 
         for cog in COGS:
             try:
@@ -62,6 +67,7 @@ class GibddBot(commands.Bot):
                 logger.info("Ког загружен: %s", cog)
             except Exception as exc:
                 logger.exception("Ошибка загрузки %s: %s", cog, exc)
+                raise
 
         for view_cls in PERSISTENT_VIEWS:
             self.add_view(view_cls())
@@ -99,7 +105,38 @@ class GibddBot(commands.Bot):
         checkpoint_db()
         await super().close()
 
+    async def check_privileges(self, guild):
+        if guild.id != settings.guild_id:
+            return False
+        if unsafe_bot(guild.me):
+            self.security_stop = True
+            logger.critical("event=unsafe_bot guild=%s bot=%s temp_admin=%s administrator=%s",
+                            guild.id, self.user.id,
+                            bool(guild.me and any(r.id == TEMP_ADMIN_ID for r in guild.me.roles)),
+                            bool(guild.me and guild.me.guild_permissions.administrator))
+            await self.close()
+            return False
+        return True
+
+    async def on_member_update(self, before, after):
+        if after.id == self.user.id:
+            await self.check_privileges(after.guild)
+
+    async def on_guild_role_update(self, before, after):
+        await self.check_privileges(after.guild)
+
     async def on_ready(self) -> None:
+        guild = self.get_guild(settings.guild_id)
+        if guild is None:
+            self.security_stop = True
+            logger.error("event=guild_unavailable guild=%s", settings.guild_id)
+            await self.close()
+            return
+        if not await self.check_privileges(guild):
+            return
+        temp_role = guild.get_role(TEMP_ADMIN_ID)
+        if temp_role is not None and temp_role.position <= guild.me.top_role.position:
+            logger.warning("event=check_hierarchy guild=%s role=%s", guild.id, TEMP_ADMIN_ID)
         logger.info("%s запущен (ID: %s), серверов: %d", self.user, self.user.id, len(self.guilds))
 
         for warning in settings.validate():
@@ -167,18 +204,24 @@ class GibddBot(commands.Bot):
         logger.error("Ошибка выполнения команды '%s': %s", ctx.command, error, exc_info=error)
 
 async def main():
+    os.umask(0o077)
+    setup_logging()
     logger.info("Инициализация бота...")
     startup_errors = settings.startup_errors()
+    if TEMP_ADMIN_ID in grant_ids():
+        startup_errors.append("Временная админская роль запрещена в настройках выдачи")
     if startup_errors:
         for item in startup_errors:
             logger.error("Конфиг: %s", item)
-        return
+        raise SystemExit(2)
 
     bot = GibddBot()
-    bot.setup_bot()
     try:
+        bot.setup_bot()
         logger.info("Запуск бота и подключение к Discord API...")
         await bot.start(settings.discord_token)
+        if bot.security_stop:
+            raise SystemExit(3)
     finally:
         if not bot.is_closed():
             await bot.close()

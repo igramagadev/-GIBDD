@@ -1,0 +1,9 @@
+# Optional host-side Fluent Bit / Fluentd forward input
+services:
+  bot:
+    logging:
+      driver: fluentd
+      options:
+        fluentd-address: "127.0.0.1:24224"
+        fluentd-async: "true"
+        tag: gibdd.bot

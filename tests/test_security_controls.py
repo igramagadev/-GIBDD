@@ -11,11 +11,17 @@ class SecurityControlTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls._tmp = tempfile.TemporaryDirectory()
+        cls.env = patch.dict(os.environ)
+        cls.env.start()
+        cls.addClassCleanup(cls.env.stop)
         os.environ["DATABASE_PATH"] = str(Path(cls._tmp.name) / "bot.db")
         os.environ["DISCORD_BOT_TOKEN"] = "test"
         os.environ["GUILD_ID"] = "1"
         import database
         import utils.helpers as helpers
+        path = patch.object(database, "DB_PATH", os.environ["DATABASE_PATH"])
+        path.start()
+        cls.addClassCleanup(path.stop)
         cls.database = database
         cls.helpers = helpers
         database.init_db()

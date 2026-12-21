@@ -1,0 +1,42 @@
+name: Offline bot checks
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: docker build -t gibdd-check .
+      - name: Test image and record inventory
+        run: |
+          image=gibdd-check
+          out=build/inventory
+          mkdir -p "$out"
+          id=$(docker image inspect --format '{{.Id}}' "$image")
+          echo "$id" > "$out/image-id.txt"
+          docker image inspect --format '{{json .RepoDigests}}' "$image" > "$out/digests.json"
+          run_python() {
+              docker run --rm --network none --read-only --cap-drop ALL \
+                  --security-opt no-new-privileges --tmpfs /tmp:rw,size=64m \
+                  --entrypoint python "$id" "$@"
+          }
+          run_python -m pip check
+          run_python -m unittest discover -s tests
+          run_python -c '
+          import importlib.metadata as md
+          import json
+          import sys
+          packages = sorted((p.name, p.version) for p in md.distributions())
+          components = [dict(type="library", name=name, version=version)
+                        for name, version in packages]
+          components.append(dict(type="platform", name="CPython", version=sys.version.split()[0]))
+          print(json.dumps(dict(bomFormat="CycloneDX", specVersion="1.5", version=1,
+                                components=components), indent=2))
+          ' > "$out/python.cdx.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: image-inventory
+          path: build/inventory/

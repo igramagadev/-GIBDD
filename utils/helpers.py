@@ -1,3 +1,6 @@
+from utils.role_policy import change_nick, change_roles
+from utils.operations import ERROR, begin, finish
+from utils.role_policy import protected as is_protected_role
 import re
 import time
 import datetime
@@ -241,30 +244,6 @@ def is_leader(member: disnake.abc.User) -> bool:
 
 def is_senior(member: disnake.Member) -> bool:
     return is_leader(member) or is_ss(member)
-
-def is_protected_role(role: disnake.Role) -> bool:
-
-    if settings.ss_role_id and role.id == settings.ss_role_id:
-        return True
-
-    if role.id in settings.protected_role_ids:
-        return True
-
-    dangerous_perms = (
-        role.permissions.administrator,
-        role.permissions.manage_guild,
-        role.permissions.manage_roles,
-        role.permissions.manage_channels,
-        role.permissions.manage_webhooks,
-        role.permissions.ban_members,
-        role.permissions.kick_members,
-        role.permissions.moderate_members,
-        role.permissions.mention_everyone,
-    )
-    if any(dangerous_perms):
-        return True
-
-    return False
 
 def role_can_be_granted(bot_member: disnake.Member | None, role: disnake.Role | None) -> bool:
     return can_manage_role(bot_member, role) and not is_protected_role(role)
@@ -535,8 +514,8 @@ async def give_blacklist(
     reason: str,
     duration_str: str,
     added_by: disnake.abc.User,
+    confirmation: int | None = None,
 ) -> list[str]:
-    from database import add_to_blacklist
 
     errors: list[str] = []
     expires_at_dt, duration_error = blacklist_deadline(duration_str)
@@ -548,8 +527,10 @@ async def give_blacklist(
     static_id = sanitize_user_text(static_id)
     reason = sanitize_user_text(reason)
 
-    add_to_blacklist(
-        user_id=user_id,
+    op = begin(guild, added_by.id, user_id, member, "blacklist", confirmation=confirmation)
+    if not op:
+        return [ERROR]
+    blacklist = dict(
         nickname=plain_name(nickname),
         static_id=static_id or "Не указан",
         reason=reason,
@@ -566,19 +547,29 @@ async def give_blacklist(
         elif role_can_be_granted(bot_member, role):
             try:
                 if role not in member.roles:
-                    await member.add_roles(role, reason=discord_reason("ЧС", added_by.id, user_id))
+                    await change_roles(member, role, reason=discord_reason("ЧС", added_by.id, user_id) + f" op:{op}")
             except Exception as exc:
                 errors.append(f"Роль ЧС: {exc}")
         else:
             errors.append("Роль ЧС выше роли бота")
         try:
-            await member.edit(
+            await change_nick(member,
                 nick=status_nick("Уволен + ЧС", nickname or member.display_name),
-                reason=discord_reason("ЧС ник", added_by.id, user_id),
+                reason=discord_reason("ЧС ник", added_by.id, user_id) + f" op:{op}",
             )
         except Exception as exc:
             errors.append(f"Ник ЧС: {exc}")
 
+    if not finish(op, errors, blacklist=blacklist, audit=dict(
+            action="Чёрный список",
+            target_user_id=user_id,
+            target_user_name=nickname or str(user_id),
+            target_static_id=static_id,
+            reason=f"{duration_display}. {reason}",
+            performed_by_id=added_by.id,
+            performed_by_name=str(added_by),
+    )):
+        return [ERROR]
     pings = " ".join(f"<@&{role_id}>" for role_id in settings.blacklist_ping_roles if role_id)
     mention = member.mention if member is not None else f"<@{user_id}>"
     text = (
@@ -602,17 +593,6 @@ async def give_blacklist(
         except Exception as exc:
             logger.error("Не удалось отправить уведомление в ЧС: %s", exc)
             errors.append(f"Канал ЧС: {exc}")
-    from database import add_audit_record
-    if not add_audit_record(
-        action="Чёрный список",
-        target_user_id=user_id,
-        target_user_name=nickname or str(user_id),
-        target_static_id=static_id,
-        reason=f"{duration_display}. {reason}",
-        performed_by_id=added_by.id,
-        performed_by_name=str(added_by),
-    ):
-        errors.append("Запись аудита не сохранена")
     _schedule_blacklist_roster(guild)
     await report_security(
         guild,
@@ -627,7 +607,6 @@ async def take_blacklist(
     reason: str,
     actor: disnake.abc.User | None,
 ) -> list[str]:
-    from database import add_audit_record, remove_from_blacklist
 
     errors: list[str] = []
     reason = sanitize_user_text(reason)
@@ -635,18 +614,22 @@ async def take_blacklist(
     if member is None:
         try:
             member = await guild.fetch_member(user_id)
-        except Exception:
+        except disnake.NotFound:
             member = None
+        except disnake.HTTPException:
+            return [ERROR]
 
+    op = begin(guild, actor.id if actor else 0, user_id, member, "unlist")
+    if not op:
+        return [ERROR]
     if member is not None:
         bot_member = guild.me
         role = guild.get_role(settings.blacklist_role_id) if settings.blacklist_role_id else None
         if role and role in member.roles:
             if can_manage_role(bot_member, role):
                 try:
-                    await member.remove_roles(
-                        role,
-                        reason=discord_reason("Снятие ЧС", actor.id if actor is not None else 0, user_id),
+                    await change_roles(member, role, remove=True,
+                        reason=discord_reason("Снятие ЧС", actor.id if actor is not None else 0, user_id) + f" op:{op}",
                     )
                 except Exception as exc:
                     errors.append(f"Снять роль ЧС: {exc}")
@@ -658,14 +641,22 @@ async def take_blacklist(
                 nick = status_nick("Уволен", member.display_name)
             else:
                 nick = plain_name(member.display_name)[:32]
-            await member.edit(
+            await change_nick(member,
                 nick=nick,
-                reason=discord_reason("Снятие ЧС ник", actor.id if actor is not None else 0, user_id),
+                reason=discord_reason("Снятие ЧС ник", actor.id if actor is not None else 0, user_id) + f" op:{op}",
             )
         except Exception as exc:
             errors.append(f"Ник: {exc}")
 
-    remove_from_blacklist(user_id)
+    if not finish(op, errors, unlist=True, audit=dict(
+            action="Снятие ЧС",
+            target_user_id=user_id,
+            target_user_name=member.display_name if member is not None else str(user_id),
+            reason=reason,
+            performed_by_id=actor.id if actor is not None else 0,
+            performed_by_name=str(actor) if actor is not None else "срок истёк",
+    )):
+        return [ERROR]
     mention = member.mention if member is not None else f"<@{user_id}>"
     actor_line = actor.mention if actor is not None else "срок истёк"
     text = (
@@ -687,15 +678,6 @@ async def take_blacklist(
             errors.append(f"Канал ЧС: {exc}")
     elif settings.blacklist_channel_id:
         errors.append("Канал ЧС не найден")
-    if not add_audit_record(
-        action="Снятие ЧС",
-        target_user_id=user_id,
-        target_user_name=member.display_name if member is not None else str(user_id),
-        reason=reason,
-        performed_by_id=actor.id if actor is not None else 0,
-        performed_by_name=str(actor) if actor is not None else "срок истёк",
-    ):
-        errors.append("Запись аудита не сохранена")
     _schedule_blacklist_roster(guild)
     return errors
 
@@ -941,7 +923,7 @@ async def strip_service_roles(
             errors.append(f"Роль '{role.name}' выше бота")
             continue
         try:
-            await target.remove_roles(role, reason=reason[:512])
+            await change_roles(target, role, remove=True, reason=reason[:512])
             removed.append(clean_role_name(role.name))
         except Exception as exc:
             errors.append(f"{role.name}: {exc}")
@@ -976,7 +958,7 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
     base = guild.get_role(settings.base_role_id)
     if _add_safe(base):
         try:
-            await target.add_roles(base, reason=reason[:512])
+            await change_roles(target, base, reason=reason[:512])
             issued.append(clean_role_name(base.name))
         except Exception as e: errors.append(str(e))
 
@@ -990,7 +972,7 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
             d_role = guild.get_role(d_id)
             if _add_safe(d_role):
                 try:
-                    await target.add_roles(d_role, reason=reason[:512])
+                    await change_roles(target, d_role, reason=reason[:512])
                     issued.append(clean_role_name(d_role.name))
                 except Exception as e: errors.append(str(e))
 
@@ -1002,13 +984,14 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
             old_r = guild.get_role(r_id)
             if _rem_safe(old_r):
                 try:
-                    await target.remove_roles(old_r, reason=reason[:512])
+                    await change_roles(target, old_r, remove=True, reason=reason[:512])
                     removed.append(clean_role_name(old_r.name))
-                except Exception as e: pass
+                except Exception as exc:
+                    errors.append(str(exc))
 
     if _add_safe(rank_role):
         try:
-            await target.add_roles(rank_role, reason=reason[:512])
+            await change_roles(target, rank_role, reason=reason[:512])
             issued.append(clean_role_name(rank_role.name))
         except Exception as e: errors.append(str(e))
         
@@ -1016,15 +999,16 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
     if rank_lower in ("рядовой", "мл. сержант", "младший сержант", "мл.сержант"):
         if _add_safe(cadet):
             try:
-                await target.add_roles(cadet, reason=reason[:512])
+                await change_roles(target, cadet, reason=reason[:512])
                 issued.append(clean_role_name(cadet.name))
             except Exception as e: errors.append(str(e))
     else:
         if _rem_safe(cadet):
             try:
-                await target.remove_roles(cadet, reason=reason[:512])
+                await change_roles(target, cadet, remove=True, reason=reason[:512])
                 removed.append(clean_role_name(cadet.name))
-            except Exception as e: pass
+            except Exception as exc:
+                errors.append(str(exc))
 
     if override_dept:
         current_dept = canonical_dept(override_dept)
@@ -1055,15 +1039,17 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
             old_d = guild.get_role(old_role_id)
             if _rem_safe(old_d):
                 try:
-                    await target.remove_roles(old_d, reason=reason[:512])
+                    await change_roles(target, old_d, remove=True, reason=reason[:512])
                     removed.append(clean_role_name(old_d.name))
-                except Exception: pass
+                except Exception as exc:
+                    errors.append(str(exc))
         new_d = guild.get_role(new_role_id) if new_role_id else None
         if _add_safe(new_d):
             try:
-                await target.add_roles(new_d, reason=reason[:512])
+                await change_roles(target, new_d, reason=reason[:512])
                 issued.append(clean_role_name(new_d.name))
-            except Exception: pass
+            except Exception as exc:
+                errors.append(str(exc))
             
     if new_pos_role_name and new_pos_role_name in settings.position_role_ids:
         new_pos_role_id = settings.position_role_ids[new_pos_role_name]
@@ -1077,27 +1063,30 @@ async def sync_user_roles_and_nickname(target: disnake.Member, guild: disnake.Gu
         if pos_id == new_pos_role_id:
             if _add_safe(pos_r):
                 try:
-                    await target.add_roles(pos_r, reason=reason[:512])
+                    await change_roles(target, pos_r, reason=reason[:512])
                     issued.append(clean_role_name(pos_r.name))
-                except Exception: pass
+                except Exception as exc:
+                    errors.append(str(exc))
         else:
             if _rem_safe(pos_r):
                 try:
-                    await target.remove_roles(pos_r, reason=reason[:512])
+                    await change_roles(target, pos_r, remove=True, reason=reason[:512])
                     removed.append(clean_role_name(pos_r.name))
-                except Exception: pass
+                except Exception as exc:
+                    errors.append(str(exc))
 
     fired = guild.get_role(settings.fired_role_id)
     if _rem_safe(fired):
         try:
-            await target.remove_roles(fired, reason=reason[:512])
+            await change_roles(target, fired, remove=True, reason=reason[:512])
             removed.append(clean_role_name(fired.name))
-        except Exception: pass
+        except Exception as exc:
+            errors.append(str(exc))
         
     prefix = new_nick.split(" | ", 1)[0] if " | " in new_nick else new_nick
     final_nick = fit_nickname(prefix, base_name) if " | " in new_nick else new_nick[:32]
     try:
-        await target.edit(nick=final_nick, reason=reason[:512])
+        await change_nick(target, nick=final_nick, reason=reason[:512])
     except Exception as e:
         errors.append(f"Ник: {e}")
 

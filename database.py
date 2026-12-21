@@ -1,4 +1,6 @@
 import logging
+from contextlib import closing, contextmanager
+from uuid import uuid4
 import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -183,6 +185,20 @@ def init_db() -> None:
         INSERT OR IGNORE INTO user_tree (ancestor_id, descendant_id, depth)
         SELECT user_id, user_id, 0 FROM users
     """)
+    cursor.executescript("""
+        CREATE TABLE IF NOT EXISTS operations (
+            id TEXT PRIMARY KEY, guild_id INTEGER NOT NULL, actor_id INTEGER NOT NULL,
+            target_id INTEGER NOT NULL, intent TEXT NOT NULL, created_at TEXT NOT NULL,
+            state TEXT NOT NULL, audit_id INTEGER REFERENCES audit_records(id),
+            finished_at TEXT
+        );
+        CREATE TABLE IF NOT EXISTS operation_reviews (
+            operation_id TEXT PRIMARY KEY REFERENCES operations(id),
+            reviewed_at TEXT NOT NULL, reviewer TEXT NOT NULL, ticket TEXT NOT NULL
+        );
+        CREATE UNIQUE INDEX IF NOT EXISTS one_pending_per_target
+        ON operations(target_id) WHERE state IN ('started', 'review');
+    """)
     _backfill_record_tree(conn)
 
     conn.commit()
@@ -356,24 +372,107 @@ def _backfill_record_tree(conn: sqlite3.Connection) -> None:
         if user_id:
             _relink_records(conn, user_id)
 
-def link_user_parent(user_id: int, parent_id: int) -> bool:
+@contextmanager
+def _write(existing):
+    if existing is not None:
+        yield existing
+    else:
+        with closing(_connect()) as conn, conn:
+            yield conn
+
+
+def start_operation(guild_id, actor_id, target_id, intent, *, confirmation=None):
+    op = uuid4().hex
+    with _write(None) as conn:
+        if confirmation is not None:
+            result = conn.execute(
+                "UPDATE staff_requests SET want_bl=0, updated_at=? WHERE message_id=? "
+                "AND target_id=? AND status='approved' AND want_bl=1", (_now(), confirmation, target_id))
+            if result.rowcount != 1:
+                raise DatabaseCheckError("Подтверждение уже использовано")
+        conn.execute(
+            "INSERT INTO operations(id,guild_id,actor_id,target_id,intent,created_at,state) "
+            "VALUES (?,?,?,?,?,?,'started')", (op, guild_id, actor_id, target_id, intent, _now())
+        )
+    logger.info("event=started op=%s guild=%s actor=%s target=%s intent=%s",
+                op, guild_id, actor_id, target_id, intent)
+    return op
+
+
+def pending_operations():
+    with closing(_connect()) as conn:
+        return conn.execute(
+            "SELECT id, guild_id, actor_id, target_id, state FROM operations "
+            "WHERE state IN ('started','review')"
+        ).fetchall()
+
+
+def acknowledge_review(op, reviewer, ticket):
+    """Only after manual reconciliation. Never repeat a Discord action here."""
+    with _write(None) as conn:
+        result = conn.execute(
+            "UPDATE operations SET state='reconciled' WHERE id=? AND state IN ('started','review')",
+            (op,))
+        if result.rowcount != 1:
+            raise DatabaseCheckError("Нет незакрытой операции с таким ID")
+        conn.execute("INSERT INTO operation_reviews VALUES (?,?,?,?)", (op, _now(), reviewer, ticket))
+
+
+def finish_operation(op, *, audit, employee=None, parent=None, dismiss=False,
+                     application=None, staff=None, blacklist=None, unlist=False,
+                     review=False):
+    """No Discord I/O here. On any failure the durable intent remains unresolved."""
+    state = "review" if review else "done"
+    with _write(None) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute("SELECT * FROM operations WHERE id=? AND state='started'", (op,)).fetchone()
+        target = audit["target_user_id"]
+        actor = audit["performed_by_id"]
+        if not row or row["target_id"] != target or row["actor_id"] != actor:
+            raise DatabaseCheckError("Несовпадение операции и аудита")
+        if employee:
+            add_or_update_user(target, *employee, connection=conn)
+        if parent and not link_user_parent(target, parent, connection=conn):
+            raise DatabaseCheckError("Не удалось записать подчинение")
+        if dismiss:
+            release_user(target, connection=conn)
+        if blacklist:
+            add_to_blacklist(user_id=target, connection=conn, **blacklist)
+        if unlist:
+            remove_from_blacklist(target, connection=conn)
+        audit_id = add_audit_record(connection=conn, **audit)
+        if not audit_id:
+            raise DatabaseCheckError("Не удалось сохранить аудит")
+        if application is not None:
+            result = conn.execute(
+                "UPDATE applications SET status='issued',reviewer_id=?,reviewer_name=?,updated_at=? "
+                "WHERE id=? AND user_id=? AND status='processing'",
+                (actor, audit["performed_by_name"], _now(), application, target))
+            if result.rowcount != 1:
+                raise DatabaseCheckError("Статус заявки изменён")
+        if staff is not None:
+            result = conn.execute(
+                "UPDATE staff_requests SET status='approved',updated_at=? "
+                "WHERE message_id=? AND target_id=? AND status='processing'", (_now(), staff, target))
+            if result.rowcount != 1:
+                raise DatabaseCheckError("Статус рапорта изменён")
+        conn.execute("UPDATE operations SET state=?,audit_id=?,finished_at=? WHERE id=?",
+                     (state, audit_id, _now(), op))
+    logger.log(logging.ERROR if review else logging.INFO,
+               "event=%s op=%s guild=%s actor=%s target=%s audit=%s",
+               state, op, row["guild_id"], actor, target, audit_id)
+
+
+def link_user_parent(user_id: int, parent_id: int, connection=None) -> bool:
     from config.settings import settings
     if settings.leader_id and user_id == settings.leader_id:
         return True
-    conn = _connect()
-    try:
+    with _write(connection) as conn:
         linked = _link_parent(conn, user_id, parent_id)
-        conn.commit()
         return linked
-    except sqlite3.Error as exc:
-        logger.error("Ошибка link_user_parent(%s -> %s): %s", user_id, parent_id, exc)
-        return False
-    finally:
-        conn.close()
 
-def release_user(user_id: int) -> None:
-    conn = _connect()
-    try:
+def release_user(user_id: int, connection=None) -> None:
+    with _write(connection) as conn:
         parent = conn.execute(
             "SELECT parent_id FROM users WHERE user_id = ?",
             (user_id,),
@@ -396,11 +495,6 @@ def release_user(user_id: int) -> None:
             "UPDATE users SET status = ?, updated_at = ? WHERE user_id = ?",
             ("fired", _now(), user_id),
         )
-        conn.commit()
-    except sqlite3.Error as exc:
-        logger.error("Ошибка release_user(%s): %s", user_id, exc)
-    finally:
-        conn.close()
 
 def command_refusal(actor_id: int, target_id: int, *, actor_is_ss: bool) -> str | None:
     from config.settings import settings
@@ -441,9 +535,8 @@ def command_refusal(actor_id: int, target_id: int, *, actor_is_ss: bool) -> str 
         conn.close()
 
 def add_or_update_user(user_id: int, nickname: str, static_id: str,
-                       rank: str, status: str) -> None:
-    conn = _connect()
-    try:
+                       rank: str, status: str, connection=None) -> None:
+    with _write(connection) as conn:
         conn.execute(
             """
             INSERT INTO users (user_id, nickname, static_id, rank, status, updated_at)
@@ -459,11 +552,6 @@ def add_or_update_user(user_id: int, nickname: str, static_id: str,
              _now()),
         )
         _ensure_self(conn, user_id)
-        conn.commit()
-    except sqlite3.Error as exc:
-        logger.error("Ошибка add_or_update_user(%s): %s", user_id, exc)
-    finally:
-        conn.close()
 
 def sync_employee_records(members: list[tuple[int, str, str | None]]) -> int:
     """Обновить кадровые записи по ролям, сохранив анкету и подчинение."""
@@ -476,6 +564,9 @@ def sync_employee_records(members: list[tuple[int, str, str | None]]) -> int:
                 row["user_id"] for row in conn.execute("SELECT user_id, expires_at FROM blacklist")
                 if _blacklist_active(row["expires_at"])
             }
+            blocked.update(row[0] for row in conn.execute(
+                "SELECT target_id FROM operations WHERE state IN ('started','review')"
+            ))
             now = _now()
             for user_id, nickname, rank in members:
                 if user_id in blocked:
@@ -632,9 +723,8 @@ def get_user_latest_application(user_id: int) -> tuple | None:
 
 def add_to_blacklist(user_id: int, nickname: str, static_id: str,
                      reason: str, added_by_id: int, added_by_name: str,
-                     expires_at: str | None = None) -> None:
-    conn = _connect()
-    try:
+                     expires_at: str | None = None, connection=None) -> None:
+    with _write(connection) as conn:
         conn.execute(
             """
             INSERT INTO blacklist
@@ -652,11 +742,6 @@ def add_to_blacklist(user_id: int, nickname: str, static_id: str,
              added_by_name, expires_at),
         )
         _link_record(conn, "blacklist", user_id, user_id)
-        conn.commit()
-    except sqlite3.Error as exc:
-        logger.error("Ошибка add_to_blacklist(%s): %s", user_id, exc)
-    finally:
-        conn.close()
 
 def get_last_promotion_time(user_id: int) -> datetime | None:
     try:
@@ -687,15 +772,9 @@ def get_last_promotion_time(user_id: int) -> datetime | None:
     finally:
         conn.close()
 
-def remove_from_blacklist(user_id: int) -> None:
-    conn = _connect()
-    try:
+def remove_from_blacklist(user_id: int, connection=None) -> None:
+    with _write(connection) as conn:
         conn.execute("DELETE FROM blacklist WHERE user_id = ?", (user_id,))
-        conn.commit()
-    except sqlite3.Error as exc:
-        logger.error("Ошибка remove_from_blacklist(%s): %s", user_id, exc)
-    finally:
-        conn.close()
 
 def _blacklist_active(expires_at: str | None) -> bool:
     if expires_at is None or str(expires_at).strip() == "":
@@ -775,14 +854,18 @@ def reopen_stuck_claims(max_age_minutes: int | None = 15) -> tuple[int, int]:
     try:
         app_ids = []
         for row in conn.execute(
-            "SELECT id, updated_at FROM applications WHERE status = 'processing'"
+            "SELECT id, updated_at FROM applications WHERE status = 'processing' "
+            "AND NOT EXISTS (SELECT 1 FROM operations WHERE target_id = applications.user_id "
+            "AND state IN ('started', 'review'))"
         ):
             moment = parse_stored_time(row["updated_at"])
             if cutoff is None or moment is None or moment <= cutoff:
                 app_ids.append(row["id"])
         req_ids = []
         for row in conn.execute(
-            "SELECT id, updated_at, created_at FROM staff_requests WHERE status = 'processing'"
+            "SELECT id, updated_at, created_at FROM staff_requests WHERE status = 'processing' "
+            "AND NOT EXISTS (SELECT 1 FROM operations WHERE target_id = staff_requests.target_id "
+            "AND state IN ('started', 'review'))"
         ):
             moment = parse_stored_time(row["updated_at"]) or parse_stored_time(row["created_at"])
             if cutoff is None or moment is None or moment <= cutoff:
@@ -845,9 +928,8 @@ def add_audit_record(*, action: str, target_user_id: int,
                      target_rank: str = "", target_position: str = "",
                      method: str = "", reason: str = "",
                      performed_by_id: int, performed_by_name: str,
-                     issued_roles: str = "", removed_roles: str = "") -> bool:
-    conn = _connect()
-    try:
+                     issued_roles: str = "", removed_roles: str = "", connection=None) -> int:
+    with _write(connection) as conn:
         cursor = conn.execute(
             """
             INSERT INTO audit_records
@@ -861,13 +943,7 @@ def add_audit_record(*, action: str, target_user_id: int,
              performed_by_id, performed_by_name, issued_roles, removed_roles),
         )
         _link_record(conn, "audit", cursor.lastrowid, target_user_id)
-        conn.commit()
-        return True
-    except sqlite3.Error as exc:
-        logger.error("Ошибка add_audit_record: %s", exc)
-        return False
-    finally:
-        conn.close()
+        return cursor.lastrowid
 
 def get_recent_audit_records(limit: int = 20) -> list[tuple]:
     conn = _connect()

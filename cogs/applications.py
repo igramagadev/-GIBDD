@@ -1,4 +1,5 @@
-from config import settings
+from utils.role_policy import change_nick, change_roles
+from utils.operations import complete, prepare
 import logging
 import sqlite3
 from datetime import datetime
@@ -10,12 +11,8 @@ from database import (
     claim_application,
     update_application_status,
     get_application_by_message_id,
-    add_audit_record,
     get_user,
-    add_or_update_user,
     command_refusal,
-    link_user_parent,
-    release_user,
     reopen_stuck_claims,
     sync_employee_records,
 )
@@ -245,10 +242,7 @@ class RejectionReasonModal(disnake.ui.Modal):
             docs=docs_url
         )
         await self.interaction_message.edit(components=[container])
-        logger.info(
-            "ЗАЯВКА ОТКЛОНЕНА | Номер: #%s | Пользователь: %s (%s) | Ник: %s | Static ID: %s | Звание: %s | Способ: %s | Отклонил: %s (ID: %s) | Причина: %s",
-            app_id, user_name, user_id, nickname, static_id, rank, method, member, member.id, reason_val
-        )
+        logger.info("event=application_rejected app=%s actor=%s target=%s", app_id, member.id, user_id)
         dm_status = "ЛС закрыты"
         if target:
             desc_dm = (
@@ -348,21 +342,25 @@ class ApplicationActionView(disnake.ui.View):
                 release()
                 await interaction.followup.send(components=[v2_msg(tree_block)], ephemeral=True)
                 return
-            if not link_user_parent(target.id, member.id):
+            rank_role = find_rank_role(guild, rank)
+            if not recert_transfer and not rank_role:
                 release()
                 await interaction.followup.send(
-                    components=[v2_msg("Не удалось записать подчинение. Заявка не одобрена.")],
+                    components=[v2_msg(f"Роль звания «{rank}» не найдена. Заявка не одобрена.")],
                     ephemeral=True,
                 )
                 return
 
+            op = await prepare(interaction, target, f"application:{app_id}:{rank}")
+            if not op:
+                return
             bot_member = guild.get_member(interaction.client.user.id)
             errors = []
             issued_roles = []
             removed_roles_list = []
             from utils.helpers import sync_user_roles_and_nickname
 
-            role_reason = discord_reason("Заявка", member.id, target.id)
+            role_reason = discord_reason("Заявка", member.id, target.id) + f" op:{op}"
             if recert_transfer:
                 stripped, strip_errors = await strip_service_roles(
                     target, guild, bot_member, remove_fired=True, reason=role_reason
@@ -394,7 +392,7 @@ class ApplicationActionView(disnake.ui.View):
 
                 if roles_to_add:
                     try:
-                        await target.add_roles(*roles_to_add, reason=role_reason)
+                        await change_roles(target, *roles_to_add, reason=role_reason)
                         issued_roles.extend([clean_role_name(r.name) for r in roles_to_add])
                     except Exception as e:
                         errors.append(f"Выдать роли: {e}")
@@ -404,53 +402,41 @@ class ApplicationActionView(disnake.ui.View):
                     available = 32 - len("Переаттестация | ")
                     raw_nick = f"Переаттестация | {nickname[:available]}"
                 try:
-                    await target.edit(nick=raw_nick, reason=role_reason)
+                    await change_nick(target, nick=raw_nick, reason=role_reason)
                 except Exception as e:
                     errors.append(f"Ник: {e}")
 
-                add_or_update_user(target.id, nickname, static_id, "Переаттестация", "active")
-                if not link_user_parent(target.id, member.id):
-                    errors.append("Не удалось записать подчинение")
                 action_text = "Принять (на Переаттестацию)"
                 log_rank = "Переаттестация"
             else:
-                rank_role = find_rank_role(guild, rank)
-                if not rank_role:
-                    release()
-                    await interaction.followup.send(
-                        components=[v2_msg(f"Роль звания «{rank}» не найдена. Заявка не одобрена.")],
-                        ephemeral=True,
-                    )
-                    return
                 new_issued, new_removed, new_errors = await sync_user_roles_and_nickname(
                     target, guild, rank, bot_member, nickname_override=nickname, reason=role_reason
                 )
                 issued_roles.extend(new_issued)
                 removed_roles_list.extend(new_removed)
                 errors.extend(new_errors)
-                add_or_update_user(target.id, nickname, static_id, rank, "active")
-                if not link_user_parent(target.id, member.id):
-                    errors.append("Не удалось записать подчинение")
                 action_text = "Принять"
                 log_rank = rank
 
-            update_application_status(app_id, "issued", member.id, str(member))
-            
-            if not add_audit_record(
-                action=action_text,
-                target_user_id=target.id,
-                target_user_name=str(target),
-                target_static_id=static_id,
-                target_rank=log_rank,
-                target_position="Академия ГИБДД" if log_rank.lower() in ("рядовой", "младший сержант", "переаттестация") else "",
-                method=method,
-                reason=f"Одобрение заявки на роль (#{app_id})",
-                performed_by_id=member.id,
-                performed_by_name=str(member),
-                issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
-                removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет",
+            if not await complete(
+                interaction, op, errors, application=app_id, parent=member.id,
+                employee=(nickname, static_id, log_rank, "active"),
+                audit=dict(
+                    action=action_text,
+                    target_user_id=target.id,
+                    target_user_name=str(target),
+                    target_static_id=static_id,
+                    target_rank=log_rank,
+                    target_position="Академия ГИБДД" if log_rank.lower() in ("рядовой", "младший сержант", "переаттестация") else "",
+                    method=method,
+                    reason=f"Одобрение заявки на роль (#{app_id})",
+                    performed_by_id=member.id,
+                    performed_by_name=str(member),
+                    issued_roles=", ".join(issued_roles) if issued_roles else "Нет",
+                    removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет",
+                ),
             ):
-                errors.append("Запись аудита не сохранена")
+                return
             try:
                 from cogs.audit import post_audit_container, build_audit_container
                 await post_audit_container(
@@ -484,10 +470,7 @@ class ApplicationActionView(disnake.ui.View):
                 docs=docs_url
             )
             await interaction.message.edit(components=[new_container])
-            logger.info(
-                "ЗАЯВКА ОДОБРЕНА + РОЛИ ВЫДАНЫ | Номер: #%s | Пользователь: %s (%s) | Ник: %s | Static ID: %s | Звание: %s | Способ: %s | Одобрил: %s (ID: %s) | Выданные роли: %s",
-                app_id, user_name, user_id, nickname, static_id, rank, method, member, member.id, ", ".join(issued_roles) if issued_roles else "Нет"
-            )
+            logger.info("event=application_issued op=%s", op)
             desc_dm = (
                 f"### Уведомление по заявке #{app_id}\n\n"
                 f"Ваша заявка на роль была **одобрена** {staff_title}.\n"
@@ -546,7 +529,6 @@ class ApplicationModal(disnake.ui.Modal):
         cached_static_id = get_cached_val(user_id, "ApplicationModal", "static_id", "")
         cached_method = get_cached_val(user_id, "ApplicationModal", "method", "")
         cached_rank = get_cached_val(user_id, "ApplicationModal", "desired_rank", "")
-        cached_docs = get_cached_val(user_id, "ApplicationModal", "docs", "")
         components = [
             disnake.ui.TextInput(
                 label="Никнейм (игровой ник)",
@@ -863,10 +845,7 @@ async def _submit_application(
         action_row=action_row
     )
     await app_message.edit(components=[container_with_id])
-    logger.info(
-        "НОВАЯ ЗАЯВКА | Номер: #%s | Пользователь: %s (ID: %s) | Ник: %s | Static ID: %s | Звание: %s | Способ: %s",
-        app_id, user, user.id, nickname_str, static_id_str, rank_str, method_str
-    )
+    logger.info("event=application_created app=%s target=%s", app_id, user.id)
     await interaction.followup.send(
         components=[v2_msg(f"Заявка отправлена. Номер: #{app_id}")],
         ephemeral=True,
@@ -996,10 +975,7 @@ class ResignationModal(disnake.ui.Modal):
             action_row=action_row
         )
         await app_message.edit(components=[container_with_id])
-        logger.info(
-            "НОВОЕ ЗАЯВЛЕНИЕ НА УВОЛЬНЕНИЕ | Номер: #%s | Пользователь: %s (ID: %s) | Ник: %s | Static ID: %s | Текущее звание: %s",
-            app_id, user, user.id, nickname_str, static_id_str, rank_str
-        )
+        logger.info("event=resignation_created app=%s target=%s", app_id, user.id)
         await interaction.followup.send(
             components=[v2_msg(f"Заявление на увольнение отправлено! Номер: #{app_id}")],
             ephemeral=True,
@@ -1156,7 +1132,13 @@ class ResignationApproveModal(disnake.ui.Modal):
             if penalty:
                 await interaction.followup.send(components=[v2_msg(penalty)], ephemeral=True)
                 return
-            role_reason = discord_reason("Увольнение", member.id, target.id)
+            if not claim_application(self.target_message.id):
+                await interaction.followup.send("Заявление уже обрабатывается.", ephemeral=True)
+                return
+            op = await prepare(interaction, target, f"resignation:{self.app_id}")
+            if not op:
+                return
+            role_reason = discord_reason("Увольнение", member.id, target.id) + f" op:{op}"
             bot_member = guild.get_member(interaction.client.user.id)
             errors = []
             removed_roles_list, errors = await strip_service_roles(target, guild, bot_member, reason=role_reason)
@@ -1164,7 +1146,7 @@ class ResignationApproveModal(disnake.ui.Modal):
             issued_roles_list = []
             if fired_role and fired_role not in target.roles and can_manage_role(bot_member, fired_role):
                 try:
-                    await target.add_roles(fired_role, reason=role_reason)
+                    await change_roles(target, fired_role, reason=role_reason)
                     issued_roles_list.append(clean_role_name(fired_role.name))
                 except Exception as exc:
                     errors.append(f"Уволен: {exc}")
@@ -1180,26 +1162,28 @@ class ResignationApproveModal(disnake.ui.Modal):
                 available = 32 - len("Уволен | ")
                 fired_nick = f"Уволен | {base_name[:available]}"
             try:
-                await target.edit(nick=fired_nick, reason=role_reason)
+                await change_nick(target, nick=fired_nick, reason=role_reason)
             except Exception as exc:
                 errors.append(f"Ошибка изменения ника: {exc}")
             
-            update_application_status(self.app_id, "issued", member.id, str(member))
-            release_user(target.id)
-            add_audit_record(
-                action="Уволить",
-                target_user_id=target.id,
-                target_user_name=str(target),
-                target_static_id=self.static_id,
-                target_rank="",
-                target_position="",
-                method="Заявление",
-                reason=self.reason,
-                performed_by_id=member.id,
-                performed_by_name=str(member),
-                issued_roles=", ".join(issued_roles_list) if issued_roles_list else "Нет",
-                removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет",
-            )
+            if not await complete(
+                interaction, op, errors, application=self.app_id, dismiss=True,
+                audit=dict(
+                    action="Уволить",
+                    target_user_id=target.id,
+                    target_user_name=str(target),
+                    target_static_id=self.static_id,
+                    target_rank="",
+                    target_position="",
+                    method="Заявление",
+                    reason=self.reason,
+                    performed_by_id=member.id,
+                    performed_by_name=str(member),
+                    issued_roles=", ".join(issued_roles_list) if issued_roles_list else "Нет",
+                    removed_roles=", ".join(removed_roles_list) if removed_roles_list else "Нет",
+                ),
+            ):
+                return
             from cogs.audit import build_audit_container, post_audit_container
             audit_cont = build_audit_container(
                 action_verb="увольняет",
@@ -1244,10 +1228,7 @@ class ResignationApproveModal(disnake.ui.Modal):
                     duration_str=bl_duration,
                     added_by=member,
                 ))
-            logger.info(
-                "ЗАЯВЛЕНИЕ НА УВОЛЬНЕНИЕ ОДОБРЕНО | Номер: #%s | Сотрудник: %s (ID: %s) | Выполнил: %s (ID: %s) | Снятые роли: %s",
-                self.app_id, target, target.id, member, member.id, ", ".join(removed_roles_list)
-            )
+            logger.info("event=resignation_issued op=%s", op)
             desc_dm = (
                 f"### Уведомление об увольнении #{self.app_id}\n\n"
                 f"Ваше заявление на увольнение было **одобрено** {staff_title}.\n"
@@ -1320,10 +1301,7 @@ class ResignationRejectionReasonModal(disnake.ui.Modal):
             guild=guild,
         )
         await self.interaction_message.edit(components=[container])
-        logger.info(
-            "ЗАЯВЛЕНИЕ НА УВОЛЬНЕНИЕ ОТКЛОНЕНО | Номер: #%s | Сотрудник: %s (%s) | Отклонил: %s (ID: %s) | Причина: %s",
-            app_id, user_name, user_id, member, member.id, reason_val
-        )
+        logger.info("event=resignation_rejected app=%s actor=%s target=%s", app_id, member.id, user_id)
         dm_status = "ЛС закрыты"
         if target:
             desc_dm = (

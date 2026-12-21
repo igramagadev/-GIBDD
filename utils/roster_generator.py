@@ -193,7 +193,7 @@ def _is_roster_message(message) -> bool:
 async def update_cpps_roster(guild):
     import logging
     import disnake
-    from config.constants import settings
+    from config.settings import settings
     from database import get_user
     from utils.helpers import get_member_rank_index
 
@@ -353,7 +353,7 @@ def build_blacklist_roster_components(lines: list[str]):
 async def update_blacklist_roster(guild):
     import logging
     import disnake
-    from config.constants import settings
+    from config.settings import settings
     from database import get_blacklist
 
     logger = logging.getLogger(__name__)
