@@ -36,7 +36,7 @@ jobs:
           print(json.dumps(dict(bomFormat="CycloneDX", specVersion="1.5", version=1,
                                 components=components), indent=2))
           ' > "$out/python.cdx.json"
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: image-inventory
           path: build/inventory/
